@@ -2,7 +2,6 @@
 .env
 .env.local
 *.env
-.claude
 
 # Python
 backend/.venv/
@@ -38,6 +37,3 @@ data/raw/
 scripts/publish_static.ini
 scripts/publish_static.log
 static_site/data/
-
-# Local Claude Code settings
-.claude/settings.local.json
