@@ -29,7 +29,7 @@ async def test_record_cycle_writes_a_real_row_via_sqlite_upsert(db_session):
     )
     result = CycleResult(status="success", quotes=[quote])
 
-    written, changed = await record_cycle(db_session, collector, result)
+    written, changed, _ = await record_cycle(db_session, collector, result)
     assert len(written) == 1
     assert changed is True
 
@@ -94,13 +94,13 @@ async def test_record_cycle_skips_unchanged_reobservation(db_session):
     t0 = datetime.now(timezone.utc)
 
     first = NormalizedQuote(source_id="tsetmc", source_symbol="IDLE", observed_at=t0, last_price=10.0, volume=0.0)
-    written, changed = await record_cycle(db_session, collector, CycleResult(status="success", quotes=[first]))
+    written, changed, _ = await record_cycle(db_session, collector, CycleResult(status="success", quotes=[first]))
     assert (len(written), changed) == (1, True)
 
     again = NormalizedQuote(
         source_id="tsetmc", source_symbol="IDLE", observed_at=t0 + timedelta(seconds=5), last_price=10.0, volume=0.0
     )
-    written, changed = await record_cycle(db_session, collector, CycleResult(status="success", quotes=[again]))
+    written, changed, _ = await record_cycle(db_session, collector, CycleResult(status="success", quotes=[again]))
     assert (len(written), changed) == (0, False)
     assert len(await _rows_for(db_session, "IDLE")) == 1
 
@@ -123,7 +123,7 @@ async def test_record_cycle_writes_only_the_symbols_that_changed(db_session):
             ],
         ),
     )
-    written, changed = await record_cycle(
+    written, changed, _ = await record_cycle(
         db_session,
         collector,
         CycleResult(
@@ -170,7 +170,7 @@ async def test_record_cycle_keeps_identical_older_dated_history_rows(db_session)
     day1 = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=2)
     day2 = day1 + timedelta(days=1)
 
-    written, _ = await record_cycle(
+    written, _, _ = await record_cycle(
         db_session,
         collector,
         CycleResult(
@@ -227,3 +227,25 @@ async def test_get_latest_quotes_does_not_starve_a_slow_ticking_symbol(db_sessio
     assert "SLOW_MONTHLY_SYMBOL" in by_symbol
     assert float(by_symbol["SLOW_MONTHLY_SYMBOL"].last_price) == 42.0
     assert float(by_symbol["BUSY_SYMBOL"].last_price) == 104.0  # the latest of the 5, not an older one
+
+
+@pytest.mark.asyncio
+async def test_record_cycle_stores_daily_trades_only_when_they_change(db_session):
+    from app.models.market import FreePowerDaily
+    from tests.factories import MONTHLY, trade
+
+    collector = TSETMCCollector()
+    await ensure_data_source(db_session, collector)
+    day = datetime.now(timezone.utc).date()
+    first = CycleResult(status="success", trades=[trade(MONTHLY, day, 85_000.0, trades=3, source="tsetmc")])
+
+    _, _, written = await record_cycle(db_session, collector, first)
+    assert written == 1
+    _, _, written = await record_cycle(db_session, collector, first)  # same board 5s later
+    assert written == 0
+
+    moved = CycleResult(status="success", trades=[trade(MONTHLY, day, 86_000.0, trades=4, source="tsetmc")])
+    _, _, written = await record_cycle(db_session, collector, moved)
+    assert written == 1
+    rows = (await db_session.execute(select(FreePowerDaily))).scalars().all()
+    assert [(r.price, r.trades, r.source) for r in rows] == [(86_000.0, 4, "tsetmc")]

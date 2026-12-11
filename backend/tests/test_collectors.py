@@ -1,14 +1,16 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
+import jdatetime
 import pytest
-import respx
 
+from app.collectors import iee_collector
 from app.collectors.base import BaseCollector, NormalizedQuote
-from app.collectors.iee_new_collector import IEENewCollector
-from app.collectors.iee_old_collector import IEEOldCollector
+from app.collectors.iee_collector import IEEFreePowerCollector, year_window
 from app.collectors.tsetmc_collector import TSETMCCollector
 from app.services.market_service import quote_fingerprint
+from app.services.weather import tehran_today
+from tests.factories import future_monthly
 
 # Shaped exactly like real responses captured live on 2026-09-05 from
 # tsetmc.ir's "بورس انرژی ایران" > "برق آزاد" tab via Playwright network
@@ -84,43 +86,21 @@ SAMPLE_CONTRACTS = {
         }
     }
 }
-SAMPLE_DAILY_HISTORY = {
-    "24591292296063193": {
-        "closingPriceDaily": [
-            {
-                "dEven": 20260902,
-                "pClosing": 59500.00,
-                "pDrCotVal": 59500.00,
-                "priceChange": 904.00,
-                "zTotTran": 1.0,
-                "qTotTran5J": 500.0,
-                "qTotCap": 29750000.00,
-            },
-            {
-                "dEven": 20260901,
-                "pClosing": 58596.00,
-                "pDrCotVal": 58000.00,
-                "priceChange": -21000.00,
-                "zTotTran": 2.0,
-                "qTotTran5J": 1000.0,
-                "qTotCap": 58596000.00,
-            },
-        ]
-    }
-}
 SAMPLE_TSETMC_RAW = {
     "overview": SAMPLE_OVERVIEW,
     "demand": SAMPLE_DEMAND,
     "supply": SAMPLE_SUPPLY,
     "contracts": SAMPLE_CONTRACTS,
-    "daily_history": SAMPLE_DAILY_HISTORY,
 }
+
+
+def _compact(d: date) -> int:
+    return int(d.strftime("%Y%m%d"))
 
 
 class TestTSETMCCollectorParse:
     def test_parses_free_power_overview(self):
-        collector = TSETMCCollector()
-        quotes = collector.parse(SAMPLE_TSETMC_RAW)
+        quotes = TSETMCCollector().parse(SAMPLE_TSETMC_RAW)
         overview = next(q for q in quotes if q.source_symbol == "TSETMC_FREE_POWER_OVERVIEW")
         # The site's "ارزش کل معاملات برق آزاد" (physical + forward).
         assert overview.value == 95981760000.0
@@ -145,53 +125,32 @@ class TestTSETMCCollectorParse:
 
     def test_missing_order_book_levels_become_explicit_empty_rows(self):
         # One bid on the site -> levels 2-4 must be cleared, not left stale.
-        quotes = TSETMCCollector().parse(SAMPLE_TSETMC_RAW)
-        by_symbol = {q.source_symbol: q for q in quotes}
+        by_symbol = {q.source_symbol: q for q in TSETMCCollector().parse(SAMPLE_TSETMC_RAW)}
         assert by_symbol["TSETMC_FREE_DEMAND_L1"].last_price == 50000.0
         for level in (2, 3, 4):
             empty = by_symbol[f"TSETMC_FREE_DEMAND_L{level}"]
             assert empty.last_price is None and empty.raw == {"empty": True}
 
     def test_parses_demand_and_supply_price_levels(self):
-        collector = TSETMCCollector()
-        quotes = collector.parse(SAMPLE_TSETMC_RAW)
-        by_symbol = {q.source_symbol: q for q in quotes}
-
+        by_symbol = {q.source_symbol: q for q in TSETMCCollector().parse(SAMPLE_TSETMC_RAW)}
         demand_l1 = by_symbol["TSETMC_FREE_DEMAND_L1"]
         assert demand_l1.last_price == 50000.0  # from pMeDem, not pMeOf
         assert demand_l1.volume == 2000.0
         assert demand_l1.transaction_count == 1
-
         supply_l1 = by_symbol["TSETMC_FREE_SUPPLY_L1"]
         assert supply_l1.last_price == 50000.0  # from pMeOf
         assert supply_l1.volume == 12450.0
         assert supply_l1.transaction_count == 4
-
-        supply_l2 = by_symbol["TSETMC_FREE_SUPPLY_L2"]
-        assert supply_l2.value == 63000000000.0
+        assert by_symbol["TSETMC_FREE_SUPPLY_L2"].value == 63000000000.0
 
     def test_parses_per_contract_current_price(self):
-        collector = TSETMCCollector()
-        quotes = collector.parse(SAMPLE_TSETMC_RAW)
+        quotes = TSETMCCollector().parse(SAMPLE_TSETMC_RAW)
         contract = next(q for q in quotes if q.source_symbol == "DDP00PFBEXW050621")
         assert contract.last_price == 59000.0
         assert contract.transaction_count == 2
 
-    def test_daily_history_lands_under_the_same_symbol_as_the_live_contract(self):
-        collector = TSETMCCollector()
-        quotes = collector.parse(SAMPLE_TSETMC_RAW)
-        history_points = [
-            q
-            for q in quotes
-            if q.source_symbol == "DDP00PFBEXW050621" and q.observed_at.day in (1, 2)
-        ]
-        assert len(history_points) == 2
-        by_day = {q.observed_at.day: q for q in history_points}
-        assert by_day[2].last_price == 59500.0
-        assert by_day[1].last_price == 58596.0
-
     def _contract_quote(self, **info):
-        raw = {**SAMPLE_TSETMC_RAW, "contracts": {"24591292296063193": {"closingPriceInfo": info}}, "daily_history": {}}
+        raw = {**SAMPLE_TSETMC_RAW, "contracts": {"24591292296063193": {"closingPriceInfo": info}}}
         return next(q for q in TSETMCCollector().parse(raw) if q.source_symbol == "DDP00PFBEXW050621")
 
     def test_contract_change_is_computed_against_yesterdays_price(self):
@@ -210,218 +169,179 @@ class TestTSETMCCollectorParse:
         q = self._contract_quote(pClosing=1.0, pDrCotVal=1.0, priceYesterday=1.0, zTotTran=0.0)
         assert q.last_price is None and q.close_price is None
 
-    def test_daily_history_skips_days_without_trades(self):
-        # Live rows for untraded days carry pClosing=1 (or yesterday's
-        # price) - placeholders, not observations.
-        no_trade_day = {
-            "dEven": 20260830, "pClosing": 1.0, "pDrCotVal": 1.0, "priceChange": 0.0,
-            "zTotTran": 0.0, "qTotTran5J": 0.0, "qTotCap": 0.0,
-        }
-        history = SAMPLE_DAILY_HISTORY["24591292296063193"]["closingPriceDaily"] + [no_trade_day]
-        raw = {**SAMPLE_TSETMC_RAW, "daily_history": {"24591292296063193": {"closingPriceDaily": history}}}
-
-        quotes = TSETMCCollector().parse(raw)
-
-        history_days = {q.raw["dEven"] for q in quotes if q.raw and "dEven" in q.raw}
-        assert history_days == {20260901, 20260902}
-
     def test_unparseable_numeric_field_becomes_none_not_crash(self):
-        collector = TSETMCCollector()
         broken = {
             **SAMPLE_TSETMC_RAW,
             "overview": {"powerOverview": {**SAMPLE_OVERVIEW["powerOverview"], "dggPlus60_MarketActivityQTotCap": "not-a-number"}},
         }
-        quotes = collector.parse(broken)
-        overview = next(q for q in quotes if q.source_symbol == "TSETMC_FREE_POWER_OVERVIEW")
+        overview = next(q for q in TSETMCCollector().parse(broken) if q.source_symbol == "TSETMC_FREE_POWER_OVERVIEW")
         assert overview.value is None
 
     def test_empty_payload_returns_empty_list(self):
-        collector = TSETMCCollector()
-        assert collector.parse({}) == []
-        assert collector.parse([]) == []
+        assert TSETMCCollector().parse({}) == []
+        assert TSETMCCollector().parse([]) == []
+        assert TSETMCCollector().parse_trades({}) == []
 
 
-# Shaped like real responses captured live on 2026-08-22 from
-# https://webapi.iee.ir/api/Home/GetTradesSummary_Power and
-# https://webapi.iee.ir/api/PowerFreeMarket/GetFreePowerMarketAtAGlance?Lang=fa
-# (trimmed to the fields the collector reads) - see docs/DATA_SOURCES.md.
-SAMPLE_IEE_TRADES_SUMMARY = {
-    "results": [
-        {"period": "Day", "market": "Power", "tradedValue": 595715.997738, "tradedVolume": 165023676.0, "avgPrice": 4500.0, "tradeNo": 112},
-        {"period": "Day", "market": "Green", "tradedValue": 283174.35384, "tradedVolume": 4204536.0, "avgPrice": 67350.0, "tradeNo": 22},
-        {"period": "Day", "market": "Free", "tradedValue": 3528000.0, "tradedVolume": 33600000.0, "avgPrice": 105000.0, "tradeNo": 27},
-        {"period": "Week", "market": "Power", "tradedValue": 595715.997738, "tradedVolume": 165023676.0, "avgPrice": 0.0, "tradeNo": 0},
-        {"period": "Month", "market": "Power", "tradedValue": 39631519.214987, "tradedVolume": 11356357863.0, "avgPrice": 3533.0, "tradeNo": 1732},
-    ],
-    "isSuccess": True,
-}
+class TestTSETMCDailyTrades:
+    """The live half of free_power_daily: each listed contract's day so far."""
 
-SAMPLE_IEE_FREE_GLANCE = {
+    symbol = future_monthly()  # still tradable today
+
+    def _trades(self, **info):
+        row = {**SAMPLE_SUPPLY["bestLimitsTop"][0], "powerInstrumentDate": {"loadType": 0, "energySymbol": self.symbol}}
+        raw = {
+            **SAMPLE_TSETMC_RAW,
+            "supply": {"bestLimitsTop": [row]},
+            "contracts": {"25228469814401417": {"closingPriceInfo": info}},
+        }
+        return TSETMCCollector().parse_trades(raw)
+
+    def test_contract_trading_today_becomes_a_provisional_daily_row(self):
+        today = tehran_today()
+        # Live 2026-11-11 values for the 1405/09 monthly contract.
+        [trade] = self._trades(
+            finalLastDate=_compact(today), pClosing=89446.0, pDrCotVal=84999.0, priceMin=84999.0,
+            priceMax=90000.0, zTotTran=27.0, qTotTran5J=28782.0, qTotCap=1853589404160.0,
+        )
+        assert trade.symbol == self.symbol  # merged with IEE on energySymbol, not insCode
+        assert trade.trade_date == today
+        assert trade.source == "tsetmc"
+        assert trade.price == 89446.0 and trade.last_price == 84999.0
+        assert (trade.min_price, trade.max_price) == (84999.0, 90000.0)
+        assert trade.volume == 28782.0 and trade.trades == 27
+        assert trade.value is None  # derived from the contract's hours when stored, like IEE's
+
+    def test_untraded_contract_gives_no_row(self):
+        assert self._trades(finalLastDate=_compact(tehran_today()), pClosing=1.0, zTotTran=0.0) == []
+
+    def test_yesterdays_figures_keep_their_own_date(self):
+        # Before today's first trade, the info still describes the last trading day.
+        yesterday = tehran_today() - timedelta(days=1)
+        [trade] = self._trades(finalLastDate=_compact(yesterday), pClosing=87136.0, zTotTran=20.0, qTotTran5J=6990.0)
+        assert trade.trade_date == yesterday
+
+    def test_old_days_are_left_to_iee(self):
+        # TSETMC reuses insCodes; an old finalLastDate may belong to another contract.
+        old = tehran_today() - timedelta(days=30)
+        assert self._trades(finalLastDate=_compact(old), pClosing=64000.0, zTotTran=3.0, qTotTran5J=6000.0) == []
+
+    def test_contract_past_its_delivery_gives_no_row(self):
+        # The 1405/07 monthly contract ended 2026-10-22; a later date is another contract's.
+        raw = {**SAMPLE_TSETMC_RAW, "contracts": {"25228469814401417": {"closingPriceInfo": {
+            "finalLastDate": _compact(tehran_today()), "pClosing": 5e4, "zTotTran": 1}}}}
+        assert tehran_today() > date(2026, 10, 22)
+        assert TSETMCCollector().parse_trades(raw) == []
+
+    def test_contract_without_known_symbol_is_skipped(self):
+        raw = {**SAMPLE_TSETMC_RAW, "contracts": {"999": {"closingPriceInfo": {"finalLastDate": _compact(tehran_today()), "pClosing": 5e4, "zTotTran": 1}}}}
+        assert TSETMCCollector().parse_trades(raw) == []
+
+
+# Trimmed to 2 of the 261 rows seen live on 2026-09-05 from
+# https://webapi.iee.ir/api/PowerMarket/GetDerivativeFreePowerMarketStatistics
+SAMPLE_IEE_STATS = {
     "results": [
         {
-            "marketState": "باز",
-            "totalTradesValue": "3,528,000,000,000",
-            "totalTradesVolume": 200000,
-            "totalTradesCount": "27",
-            "kiloWattHours": "33,600,000",
-        }
-    ],
-    "isSuccess": True,
-}
-
-# Trimmed to 2 of the 448 contracts seen live on 2026-08-22 from
-# https://webapi.iee.ir/api/PowerMarket/GetDerivativePowerMarketAtGlance?Lang=fa
-SAMPLE_IEE_DERIVATIVE_GLANCE = {
-    "results": [
+            "date": "1405/06/14",
+            "energySymbol": "DDP00PFBEXW050621",
+            "contract": "بارپايه هفتگي 14050621",
+            "avgPrice": "59000",
+            "maxPrice": "59,000",
+            "minPrice": "59,000",
+            "tradeNo": "2",
+            "tradeVolumeTooltip": "300",
+            "closingPrice": "59,000",
+            "tradeValue": "2,973,600,000",
+            "kiloWattHours": "50,400",
+        },
         {
-            "marketStatus": "بسته",
-            "totalTradeNo": "111",
-            "totalTradeValue": "594,241,797,738",
-            "totalKiloWattHours": "164,696,076",
-            "trades": [
-                {
-                    "id": 193954,
-                    "contract": "بارپايه ماهانه 14050501",
-                    "date": "2026/08/22",
-                    "closingPrice": "3,533",
-                    "minPrice": "3,450",
-                    "maxPrice": "3,600",
-                    "avgPrice": "3533",
-                    "tradeValueNumber": 399919031520,
-                    "tradeNoNumber": 27,
-                    "tradeVolumeNumber": 152126,
-                    "insCode": "46989496890754718",
-                    "kiloWattHours": "113,181,744",
-                },
-                {
-                    "id": 193858,
-                    "contract": "بار متوسط ماهانه 14050501",
-                    "date": "2026/08/22",
-                    "closingPrice": "3,957",
-                    "minPrice": "3,612",
-                    "maxPrice": "3,979",
-                    "avgPrice": "3957",
-                    "tradeValueNumber": 105201049998,
-                    "tradeNoNumber": 34,
-                    "tradeVolumeNumber": 142940,
-                    "insCode": "38627205019205095",
-                    "kiloWattHours": "26,586,840",
-                },
-            ],
-        }
+            "date": "1404/01/27",
+            "energySymbol": "DDP00PFBEXM040201",
+            "contract": "بارپايه ماهانه 14040201",
+            "avgPrice": "63600",
+            "maxPrice": "64,000",
+            "minPrice": "62,000",
+            "tradeNo": "4",
+            "tradeVolumeTooltip": "5,000",
+            "closingPrice": "63,600",
+            "tradeValue": "236,592,000,000",
+            "kiloWattHours": "3,720,000",
+        },
     ],
     "isSuccess": True,
+    "pagedMetaData": [{"totalCount": 261}],
 }
 
 
-class TestIEENewCollectorParse:
-    def test_parses_day_rows_from_trades_summary(self):
-        collector = IEENewCollector()
-        quotes = collector.parse({"trades_summary": SAMPLE_IEE_TRADES_SUMMARY, "free_glance": {}})
+class TestIEEFreePowerCollector:
+    def test_parses_statistics_rows_into_final_daily_trades(self):
+        trades = IEEFreePowerCollector().parse_trades({"rows": SAMPLE_IEE_STATS["results"]})
+        weekly = next(t for t in trades if t.symbol == "DDP00PFBEXW050621")
+        assert weekly.source == "iee"
+        assert weekly.trade_date == date(2026, 9, 5)  # 1405/06/14
+        assert weekly.price == 59000.0 and weekly.trades == 2 and weekly.volume == 300.0
+        assert weekly.energy_kwh == 50400.0 and weekly.value == 2973600000.0
+        monthly = next(t for t in trades if t.symbol == "DDP00PFBEXM040201")
+        assert (monthly.min_price, monthly.max_price) == (62000.0, 64000.0)
 
-        symbols = {q.source_symbol for q in quotes}
-        assert symbols == {"IEE_POWER_DAY", "IEE_GREEN_DAY", "IEE_FREE_DAY"}
+    def test_days_without_trades_are_not_observations(self):
+        # Untraded days carry a placeholder closing price ("1", or the previous close).
+        row = {**SAMPLE_IEE_STATS["results"][0], "tradeNo": "0", "closingPrice": "1"}
+        assert IEEFreePowerCollector().parse_trades({"rows": [row]}) == []
 
-        power = next(q for q in quotes if q.source_symbol == "IEE_POWER_DAY")
-        assert power.last_price == 4500.0
-        assert power.transaction_count == 112
-        # tradedValue is millions of Rials at the source; value is Rials.
-        assert power.value == pytest.approx(595715997738.0)
-        assert power.raw["tradedValue"] == 595715.997738
+    def test_quotes_are_not_produced(self):
+        assert IEEFreePowerCollector().parse({"rows": SAMPLE_IEE_STATS["results"]}) == []
 
-    def test_ignores_non_day_periods(self):
-        collector = IEENewCollector()
-        quotes = collector.parse({"trades_summary": SAMPLE_IEE_TRADES_SUMMARY, "free_glance": {}})
-        assert all("_DAY" in q.source_symbol for q in quotes)
+    def test_full_history_first_then_only_the_current_year(self):
+        collector = IEEFreePowerCollector()
+        mehr = jdatetime.date(1405, 7, 20)
+        assert collector.years_to_fetch(mehr) == [1404, 1405]
+        collector.history_synced = True
+        assert collector.years_to_fetch(mehr) == [1405]
+        assert collector.years_to_fetch(jdatetime.date(1406, 1, 10)) == [1405, 1406]
 
-    def test_parses_comma_formatted_free_glance_numbers(self):
-        collector = IEENewCollector()
-        quotes = collector.parse({"trades_summary": {}, "free_glance": SAMPLE_IEE_FREE_GLANCE})
+    def test_year_window_stops_at_today(self):
+        today = jdatetime.date(1405, 8, 21)
+        assert year_window(1404, today) == ("1404/01/01", "1404/12/29")
+        assert year_window(1405, today) == ("1405/01/01", "1405/08/21")
 
-        assert len(quotes) == 1
-        live = quotes[0]
-        assert live.source_symbol == "IEE_FREE_LIVE"
-        assert live.value == 3528000000000.0
-        assert live.transaction_count == 27
-        assert live.volume == 200000.0
-        assert live.raw["marketState"] == "باز"
+    def test_sync_interval_and_faster_retry_after_a_failure(self):
+        from app.core.config import get_settings
 
-    def test_malformed_comma_number_becomes_none_not_crash(self):
-        collector = IEENewCollector()
-        broken = {
-            "results": [{**SAMPLE_IEE_FREE_GLANCE["results"][0], "totalTradesValue": "not-a-number"}],
-            "isSuccess": True,
-        }
-        quotes = collector.parse({"trades_summary": {}, "free_glance": broken})
-        assert len(quotes) == 1
-        assert quotes[0].value is None
+        settings = get_settings()
+        collector = IEEFreePowerCollector()
+        assert collector.min_poll_interval == settings.IEE_SYNC_INTERVAL_SECONDS
+        collector.state.consecutive_failures = 1
+        assert collector.min_poll_interval == settings.IEE_RETRY_INTERVAL_SECONDS
 
-    def test_empty_payload_returns_empty_list(self):
-        collector = IEENewCollector()
-        assert collector.parse({}) == []
-        assert collector.parse("not a dict") == []
-
-    def test_parses_per_contract_trades_from_derivative_glance(self):
-        collector = IEENewCollector()
-        quotes = collector.parse({"trades_summary": {}, "free_glance": {}, "derivative_glance": SAMPLE_IEE_DERIVATIVE_GLANCE})
-
-        symbols = {q.source_symbol for q in quotes}
-        assert symbols == {
-            "IEE_POWER_DERIVATIVE_TOTAL",
-            "IEE_POWER_CONTRACT_46989496890754718",
-            "IEE_POWER_CONTRACT_38627205019205095",
-        }
-
-        contract = next(q for q in quotes if q.source_symbol == "IEE_POWER_CONTRACT_46989496890754718")
-        assert contract.last_price == 3533.0  # from comma-formatted "closingPrice"
-        assert contract.value == 399919031520.0  # from pre-parsed "tradeValueNumber", not a comma string
-        assert contract.transaction_count == 27
-        assert contract.volume == 152126.0
-
-        total = next(q for q in quotes if q.source_symbol == "IEE_POWER_DERIVATIVE_TOTAL")
-        assert total.value == 594241797738.0
-        assert total.transaction_count == 111
-
-    def test_derivative_glance_persian_text_round_trips_correctly(self):
-        # Regression check: an earlier investigation pass mistook this endpoint's
-        # Persian text for corrupted encoding, when the real cause was a Windows
-        # terminal mangling print() output during manual debugging (see
-        # iee_new_collector.py module docstring). The parsed data itself was
-        # always correct - assert that explicitly so this doesn't get "fixed"
-        # again based on how it looks in a console.
-        collector = IEENewCollector()
-        quotes = collector.parse({"trades_summary": {}, "free_glance": {}, "derivative_glance": SAMPLE_IEE_DERIVATIVE_GLANCE})
-        contract = next(q for q in quotes if q.source_symbol == "IEE_POWER_CONTRACT_46989496890754718")
-        assert contract.raw["contract"] == "بارپايه ماهانه 14050501"
-
-    def test_contract_with_missing_ins_code_is_skipped(self):
-        collector = IEENewCollector()
-        broken = {
-            "results": [
-                {
-                    "marketStatus": "بسته",
-                    "totalTradeNo": "0",
-                    "totalTradeValue": "0",
-                    "trades": [{**SAMPLE_IEE_DERIVATIVE_GLANCE["results"][0]["trades"][0], "insCode": None}],
-                }
-            ],
-            "isSuccess": True,
-        }
-        quotes = collector.parse({"trades_summary": {}, "free_glance": {}, "derivative_glance": broken})
-        assert all(not q.source_symbol.startswith("IEE_POWER_CONTRACT_") for q in quotes)
-
-
-class TestIEEOldCollectorIsUnconfiguredStub:
     @pytest.mark.asyncio
-    async def test_not_configured_cycle_makes_no_network_call(self):
-        collector = IEEOldCollector()
-        assert collector.configured is False
+    async def test_fetch_raw_requests_one_jalali_year_per_call(self, respx_mock, monkeypatch):
+        monkeypatch.setattr(iee_collector, "REQUEST_SPACING_SECONDS", 0)
+        collector = IEEFreePowerCollector()
+        route = respx_mock.get(f"{collector.base_url}{iee_collector.STATISTICS_PATH}").mock(
+            return_value=httpx.Response(200, json=SAMPLE_IEE_STATS)
+        )
+        async with httpx.AsyncClient() as client:
+            raw = await collector.fetch_raw(client)
+        this_year = jdatetime.date.fromgregorian(date=tehran_today()).year
+        assert route.call_count == this_year - iee_collector.EARLIEST_JALALI_YEAR + 1
+        assert route.calls[0].request.url.params["FromDate"] == "1404/01/01"
+        assert route.calls[0].request.url.params["ToDate"] == "1404/12/29"
+        assert len(raw["rows"]) == 2 * route.call_count
+        assert collector.history_synced
 
+    @pytest.mark.asyncio
+    async def test_unsuccessful_report_is_an_error_not_an_empty_history(self, respx_mock, monkeypatch):
+        monkeypatch.setattr(iee_collector, "REQUEST_SPACING_SECONDS", 0)
+        collector = IEEFreePowerCollector()
+        respx_mock.get(f"{collector.base_url}{iee_collector.STATISTICS_PATH}").mock(
+            return_value=httpx.Response(200, json={"isSuccess": False, "results": None})
+        )
         async with httpx.AsyncClient() as client:
             result = await collector.run_cycle(client)
-
-        assert result.status == "not_configured"
-        assert result.quotes == []
+        assert result.status == "error"
+        assert not collector.history_synced
 
 
 class TestNormalizedQuoteValidity:
@@ -430,19 +350,12 @@ class TestNormalizedQuoteValidity:
         assert not q.is_valid()
 
     def test_far_future_timestamp_is_invalid(self):
-        q = NormalizedQuote(
-            source_id="x",
-            source_symbol="a",
-            observed_at=datetime.now(timezone.utc) + timedelta(days=1),
-        )
+        q = NormalizedQuote(source_id="x", source_symbol="a", observed_at=datetime.now(timezone.utc) + timedelta(days=1))
         assert not q.is_valid()
 
     def test_normal_quote_is_valid(self):
-        q = NormalizedQuote(
-            source_id="x", source_symbol="a", observed_at=datetime.now(timezone.utc), last_price=100, volume=10
-        )
+        q = NormalizedQuote(source_id="x", source_symbol="a", observed_at=datetime.now(timezone.utc), last_price=100, volume=10)
         assert q.is_valid()
-
 
 
 class _FlakyCollector(BaseCollector):
@@ -515,16 +428,15 @@ class TestCircuitBreakerAndBackoff:
         assert collector.state.consecutive_failures == 0
 
 
-def test_iee_poll_interval_never_drops_below_its_floor():
-    # IEE's WAF throttles 5s polling with 403s - its floor must hold even
-    # in the active session, while TSETMC keeps the normal interval.
+def test_only_the_two_free_power_sources_are_collected():
     from app.collectors.manager import CollectorManager
     from app.core.config import get_settings
 
-    settings = get_settings()
     manager = CollectorManager()
     by_id = {c.source_id: c for c in manager.collectors}
-    assert manager._effective_interval(by_id["iee_new"]) >= settings.IEE_MIN_POLL_INTERVAL
+    assert set(by_id) == {"tsetmc", "iee_new"}
+    # IEE is a periodic history sync, not a live poll; TSETMC keeps the live interval.
+    assert manager._effective_interval(by_id["iee_new"]) >= get_settings().IEE_SYNC_INTERVAL_SECONDS
     assert by_id["tsetmc"].min_poll_interval == 0.0
 
 
@@ -569,42 +481,12 @@ async def test_tsetmc_collector_fetch_raw_uses_mocked_http(respx_mock):
         respx_mock.get(f"{base}/ClosingPrice/GetClosingPriceInfo/{ins_code}").mock(
             return_value=httpx.Response(200, json=SAMPLE_CONTRACTS.get(ins_code, {"closingPriceInfo": {}}))
         )
-        respx_mock.get(f"{base}/ClosingPrice/GetClosingPriceDailyList/{ins_code}/2000").mock(
-            return_value=httpx.Response(200, json=SAMPLE_DAILY_HISTORY.get(ins_code, {"closingPriceDaily": []}))
-        )
 
     async with httpx.AsyncClient() as client:
         raw = await collector.fetch_raw(client)
 
-        assert raw["overview"] == SAMPLE_OVERVIEW
-        assert raw["demand"] == SAMPLE_DEMAND
-        assert raw["supply"] == SAMPLE_SUPPLY
-        assert set(raw["contracts"].keys()) == set(all_ins_codes)
-        assert set(raw["daily_history"].keys()) == set(all_ins_codes)  # first time seeing them - fetched
-
-        # Second cycle: same contracts, already known - must NOT refetch daily history.
-        raw2 = await collector.fetch_raw(client)
-        assert raw2["daily_history"] == {}
-
-
-@pytest.mark.asyncio
-async def test_iee_new_collector_fetch_raw_uses_mocked_http(respx_mock):
-    from app.collectors.iee_new_collector import _DERIVATIVE_GLANCE_PATH, _FREE_GLANCE_PATH, _TRADES_SUMMARY_PATH
-
-    collector = IEENewCollector()
-    respx_mock.get(f"{collector.base_url}{_TRADES_SUMMARY_PATH}").mock(
-        return_value=httpx.Response(200, json=SAMPLE_IEE_TRADES_SUMMARY)
-    )
-    respx_mock.get(f"{collector.base_url}{_FREE_GLANCE_PATH}").mock(
-        return_value=httpx.Response(200, json=SAMPLE_IEE_FREE_GLANCE)
-    )
-    respx_mock.get(f"{collector.base_url}{_DERIVATIVE_GLANCE_PATH}").mock(
-        return_value=httpx.Response(200, json=SAMPLE_IEE_DERIVATIVE_GLANCE)
-    )
-    async with httpx.AsyncClient() as client:
-        raw = await collector.fetch_raw(client)
-    assert raw == {
-        "trades_summary": SAMPLE_IEE_TRADES_SUMMARY,
-        "free_glance": SAMPLE_IEE_FREE_GLANCE,
-        "derivative_glance": SAMPLE_IEE_DERIVATIVE_GLANCE,
-    }
+    assert raw["overview"] == SAMPLE_OVERVIEW
+    assert raw["demand"] == SAMPLE_DEMAND
+    assert raw["supply"] == SAMPLE_SUPPLY
+    assert set(raw["contracts"].keys()) == set(all_ins_codes)
+    assert "daily_history" not in raw  # TSETMC's per-contract history is not used (insCode reuse)

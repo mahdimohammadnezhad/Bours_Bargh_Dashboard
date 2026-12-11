@@ -1,25 +1,114 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
+import { ContractsTable } from "@/components/ContractsTable";
 import { EmptyState } from "@/components/EmptyState";
 import { ForecastSummaryCard } from "@/components/ForecastSummaryCard";
-import { PriceChart } from "@/components/PriceChart";
-import { QuotesTable } from "@/components/QuotesTable";
-import { SourceHealthPanel } from "@/components/SourceHealthPanel";
 import { StatTile } from "@/components/StatTile";
-import { StatusPill } from "@/components/StatusPill";
+import { signedPct } from "@/components/analytics/common";
+import { TimeLineChart } from "@/components/charts/TimeLineChart";
 import { api } from "@/lib/api";
-import { formatCompact, formatInt, formatPercent, formatPrice, formatRelativeTime } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
-import type { MarketStatus, PriceHistory } from "@/lib/types";
-import { quoteDisplayName, useMarketSocket, type LiveQuote } from "@/lib/useMarketSocket";
+import { formatCompact, formatCompactPrecise, formatInt, formatRelativeTime, isoDay } from "@/lib/format";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { monthTick, toTimeSeries } from "@/lib/series";
+import type { Board, BoardSummary, FreePowerHistory, MarketStatus, Series } from "@/lib/types";
+import { useMarketSocket, type LiveQuote } from "@/lib/useMarketSocket";
 
-export default function OverviewPage() {
+const SOURCE_ID = "tsetmc";
+const LEVELS = [1, 2, 3, 4];
+const CHART_DAYS = 200;
+
+const price = (v: number | null | undefined) => (v === null || v === undefined ? "—" : formatInt(Math.round(v)));
+
+function energySymbolOf(quote: LiveQuote): string | null {
+  const raw = quote.raw as { powerInstrumentDate?: { energySymbol?: string } } | null | undefined;
+  return raw?.powerInstrumentDate?.energySymbol ?? null;
+}
+
+function BestLimitsTable({ title, quotes, side }: { title: string; quotes: Map<string, LiveQuote>; side: "DEMAND" | "SUPPLY" }) {
   const { t } = useI18n();
-  const { connectionState, quotes, lastMessageAt } = useMarketSocket();
-  const [marketStatus, setMarketStatus] = useState<MarketStatus | null>(null);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [history, setHistory] = useState<PriceHistory | null>(null);
+  // Levels the book no longer has come through as empty rows (no price).
+  const rows = LEVELS.map((level) => quotes.get(`${SOURCE_ID}:TSETMC_FREE_${side}_L${level}`)).filter(
+    (q): q is LiveQuote => q !== undefined && q.last_price != null,
+  );
+  return (
+    <section className="min-w-0 rounded-lg border border-border-hairline">
+      <h3
+        className={`px-4 py-2.5 text-sm font-semibold ${
+          side === "DEMAND" ? "bg-[var(--status-good)]/10 text-[var(--status-good)]" : "bg-[var(--status-critical)]/10 text-[var(--status-critical)]"
+        }`}
+      >
+        {title}
+      </h3>
+      {rows.length === 0 ? (
+        <p className="px-4 py-6 text-center text-xs text-text-muted">{t("fp.book.empty")}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[380px] border-collapse text-sm">
+            <thead>
+              <tr className="border-b border-border-hairline bg-surface-1 text-xs text-text-muted">
+                <th className="px-3 py-2 text-start font-medium">{t("col.contract")}</th>
+                <th className="px-3 py-2 text-end font-medium">{t("col.price")}</th>
+                <th className="px-3 py-2 text-end font-medium">{t("col.volume")}</th>
+                <th className="px-3 py-2 text-end font-medium">{t("col.orders")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const symbol = energySymbolOf(row);
+                const label = (row.raw as { title?: string } | null)?.title ?? row.source_symbol;
+                return (
+                  <tr key={row.source_symbol} className="border-b border-border-hairline last:border-0">
+                    <td className="px-3 py-2 font-medium text-text-primary">
+                      {symbol ? (
+                        <Link href={`/history?symbol=${encodeURIComponent(symbol)}`} className="hover:underline" title={t("fp.book.history")}>
+                          {label}
+                        </Link>
+                      ) : (
+                        label
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-end tabular-nums text-text-primary">{price(row.last_price)}</td>
+                    <td className="px-3 py-2 text-end tabular-nums text-text-secondary">{formatInt(row.volume)}</td>
+                    <td className="px-3 py-2 text-end tabular-nums text-text-secondary">{formatInt(row.transaction_count)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function PriceTile({ series, summary }: { series: Series; summary: BoardSummary | undefined }) {
+  const { t } = useI18n();
+  if (!summary || summary.price === null) return <StatTile label={t(`fp.tile.${series}` as TranslationKey)} value="—" />;
+  const change = summary.previous_price ? 100 * (summary.price / summary.previous_price - 1) : null;
+  return (
+    <StatTile
+      label={t(`fp.tile.${series}` as TranslationKey)}
+      value={price(summary.price)}
+      delta={[
+        summary.price_jalali,
+        change !== null ? t("fp.tile.vsPrevious", { change: signedPct(change), day: summary.previous_jalali ?? "—" }) : null,
+        summary.provisional ? t("source.tsetmc") : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    />
+  );
+}
+
+export default function FreePowerPage() {
+  const { t } = useI18n();
+  const { connectionState, quotes, lastMessageAt, tradesVersion } = useMarketSocket();
+  const [board, setBoard] = useState<Board | null>(null);
+  const [history, setHistory] = useState<FreePowerHistory | null>(null);
+  const [status, setStatus] = useState<MarketStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -27,14 +116,26 @@ export default function OverviewPage() {
     return () => clearInterval(id);
   }, []);
 
+  // Stored daily figures: on load, and again whenever a source writes new ones.
   useEffect(() => {
     let cancelled = false;
-    const load = () => {
-      api
-        .marketStatus()
-        .then((s) => !cancelled && setMarketStatus(s))
-        .catch(() => undefined);
+    const start = isoDay(new Date(Date.now() - CHART_DAYS * 86_400_000));
+    Promise.all([api.board(), api.history(start)])
+      .then(([b, h]) => {
+        if (cancelled) return;
+        setBoard(b);
+        setHistory(h);
+        setError(null);
+      })
+      .catch((err) => !cancelled && setError(String(err)));
+    return () => {
+      cancelled = true;
     };
+  }, [tradesVersion]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => api.marketStatus().then((s) => !cancelled && setStatus(s)).catch(() => undefined);
     load();
     const id = setInterval(load, 15000);
     return () => {
@@ -43,160 +144,135 @@ export default function OverviewPage() {
     };
   }, []);
 
-  // Most recently changed first (the backend only pushes changes, so this
-  // reads as a live ticker), then by traded value - otherwise ~440 mostly
-  // idle IEE contracts and long-expired ones fill the visible rows in
-  // arbitrary order.
-  const quoteList = useMemo(
+  const overviewRaw = useMemo(
     () =>
-      Array.from(quotes.values())
-        // Order-book levels the book no longer has (explicit empty rows).
-        .filter((q) => !(q.raw as { empty?: boolean } | null | undefined)?.empty)
-        .sort(
-        (a, b) =>
-          new Date(b.observed_at).getTime() - new Date(a.observed_at).getTime() ||
-          (b.value ?? -1) - (a.value ?? -1),
-      ),
+      (quotes.get(`${SOURCE_ID}:TSETMC_FREE_POWER_OVERVIEW`)?.raw as {
+        marketStateTitle?: string;
+        totalValue?: number;
+        totalCount?: number;
+        mazadValue?: number;
+        mazadCount?: number;
+        f60_MarketActivityQTotCap?: number;
+        f60_MarketActivityZTotTran?: number;
+        dggPlus60_MarketActivityQTotCap?: number;
+      } | null) ?? null,
     [quotes],
   );
+  // Same rows, order and wording as tsetmc.ir's "بازار برق آزاد در یک نگاه".
+  const glance: { label: TranslationKey; value: string }[] = overviewRaw
+    ? [
+        { label: "fp.glance.marketStatus", value: overviewRaw.marketStateTitle ?? "—" },
+        { label: "fp.glance.physicalValue", value: formatCompactPrecise(overviewRaw.totalValue ?? null) },
+        { label: "fp.glance.totalCount", value: formatInt(overviewRaw.totalCount ?? null) },
+        { label: "fp.glance.mazadValue", value: formatCompactPrecise(overviewRaw.mazadValue ?? null) },
+        { label: "fp.glance.mazadCount", value: formatInt(overviewRaw.mazadCount ?? null) },
+        { label: "fp.glance.forwardValue", value: formatCompactPrecise(overviewRaw.f60_MarketActivityQTotCap ?? null) },
+        { label: "fp.glance.forwardCount", value: formatInt(overviewRaw.f60_MarketActivityZTotTran ?? null) },
+        { label: "fp.glance.totalValue", value: formatCompactPrecise(overviewRaw.dggPlus60_MarketActivityQTotCap ?? null) },
+      ]
+    : [];
 
-  // The dashboard is about Free Power: open on IEE's Free market daily
-  // average (matches tsetmc.ir's physical Free Power total). Picking the
-  // most-traded instrument instead landed on the main regulated market
-  // (~4,900 Rials/kWh vs Free Power's ~100,000+), which read as a wrong price.
-  // Falls back to today's most-traded priced instrument, then any priced quote.
-  const defaultQuote = useMemo(() => {
-    const free = quoteList.find((q) => q.source_id === "iee_new" && q.source_symbol === "IEE_FREE_DAY" && q.last_price != null);
-    if (free) return free;
-    const today = new Date().toDateString();
-    const tradedToday = quoteList.filter(
-      (q) =>
-        q.last_price != null &&
-        (q.transaction_count ?? 0) > 0 &&
-        new Date(q.observed_at).toDateString() === today,
-    );
-    const mostTraded = tradedToday.reduce<LiveQuote | null>(
-      (best, q) => (best === null || (q.value ?? 0) > (best.value ?? 0) ? q : best),
-      null,
-    );
-    return mostTraded ?? quoteList.find((q) => q.last_price != null) ?? quoteList[0] ?? null;
-  }, [quoteList]);
-
-  const effectiveSelectedKey =
-    selectedKey && quotes.has(selectedKey)
-      ? selectedKey
-      : defaultQuote
-        ? `${defaultQuote.source_id}:${defaultQuote.source_symbol}`
-        : null;
-
-  const selectedQuote = effectiveSelectedKey ? quotes.get(effectiveSelectedKey) : null;
-
-  useEffect(() => {
-    if (!selectedQuote) return;
-    let cancelled = false;
-    api
-      .priceHistory(selectedQuote.source_id, selectedQuote.source_symbol)
-      .then((h) => !cancelled && setHistory(h))
-      .catch(() => !cancelled && setHistory(null));
-    return () => {
-      cancelled = true;
-    };
-    // Only re-fetch when the selected instrument changes, not on every price tick.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedQuote?.source_id, selectedQuote?.source_symbol]);
-
-  const degradedSources = (marketStatus?.sources ?? []).filter(
-    (s) => s.status === "degraded" || s.status === "down",
-  );
-
-  const connectionLabel =
-    connectionState === "open" ? t("conn.live") : connectionState === "connecting" ? t("conn.connecting") : t("conn.disconnected");
+  const troubled = (status?.sources ?? []).filter((s) => s.status === "degraded" || s.status === "down");
+  const day = board?.summary.all;
+  const provisionalBoard = board?.rows.some((r) => r.source === "tsetmc") ?? false;
   const connectionColor =
-    connectionState === "open"
-      ? "text-[var(--status-good)]"
-      : connectionState === "connecting"
-        ? "text-[var(--status-warning)]"
-        : "text-[var(--status-critical)]";
+    connectionState === "open" ? "var(--status-good)" : connectionState === "connecting" ? "var(--status-warning)" : "var(--status-critical)";
 
   return (
     <div className="flex flex-col gap-6">
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border-hairline bg-surface-1 px-4 py-3">
-        <div className="flex items-center gap-3 text-sm">
-          <span className={`font-medium ${connectionColor}`}>● {connectionLabel}</span>
-          <span className="text-text-muted">
-            {marketStatus?.is_active_session ? t("session.active") : t("session.inactive")}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-text-primary">{t("fp.title")}</h1>
+          <p className="text-sm text-text-muted">{t("fp.subtitle")}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary">
+          <span className="font-medium" style={{ color: connectionColor }}>
+            ● {t(connectionState === "open" ? "conn.live" : connectionState === "connecting" ? "conn.connecting" : "conn.disconnected")}
           </span>
+          {overviewRaw?.marketStateTitle && <span>{t("fp.marketState", { state: overviewRaw.marketStateTitle })}</span>}
           <span className="text-text-muted">
             {t("lastUpdate")} {formatRelativeTime(lastMessageAt ? new Date(lastMessageAt).toISOString() : null, now, t)}
           </span>
         </div>
-        <div className="flex gap-2">
-          {(marketStatus?.sources ?? []).map((s) => (
-            <StatusPill key={s.source_id} status={s.status} />
-          ))}
-        </div>
-      </section>
+      </div>
 
-      {degradedSources.length > 0 && (
-        <section className="rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/10 px-4 py-3 text-sm">
-          <p className="font-medium text-text-primary">{t("alerts.title")}</p>
-          <ul className="mt-1 list-inside list-disc text-text-secondary">
-            {degradedSources.map((s) => (
-              <li key={s.source_id}>
-                <span className="ltr-content">{s.name}</span> {t("alerts.is")}{" "}
-                <strong className="ltr-content">{s.status}</strong>
-                {s.last_error ? <span className="ltr-content"> — {s.last_error}</span> : ""}
-              </li>
-            ))}
-          </ul>
-        </section>
+      {troubled.length > 0 && (
+        <Link
+          href="/health"
+          className="rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/10 px-4 py-3 text-sm text-text-primary hover:underline"
+        >
+          ⚠ {t("fp.sourceTrouble", { sources: troubled.map((s) => t(`source.name.${s.source_id}` as TranslationKey)).join("، ") })}
+        </Link>
       )}
+
+      {error && !board && <EmptyState title={t("common.loadFailed")} detail={error} />}
+
+      <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <PriceTile series="weekly" summary={board?.summary.weekly} />
+        <PriceTile series="monthly" summary={board?.summary.monthly} />
+        <PriceTile series="all" summary={day} />
+        <StatTile
+          label={t("fp.tile.activity", { day: board?.jalali ?? "—" })}
+          value={day ? formatCompact(day.value) : "—"}
+          unit={day ? t("unit.rial") : undefined}
+          delta={day ? t("fp.tile.activityDetail", { trades: formatInt(day.trades), contracts: formatInt(day.contracts) }) : null}
+        />
+      </section>
 
       <ForecastSummaryCard />
 
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <StatTile label={t("kpi.currentPrice")} value={formatPrice(selectedQuote?.last_price)} />
-        <StatTile
-          label={t("kpi.change")}
-          value={formatPercent(selectedQuote?.price_change_percent)}
-          deltaDirection={
-            !selectedQuote?.price_change_percent
-              ? "flat"
-              : selectedQuote.price_change_percent > 0
-                ? "up"
-                : "down"
-          }
-        />
-        <StatTile label={t("kpi.volume")} value={formatCompact(selectedQuote?.volume)} />
-        <StatTile label={t("kpi.tradedValue")} value={formatCompact(selectedQuote?.value)} />
-        <StatTile label={t("kpi.transactions")} value={formatInt(selectedQuote?.transaction_count)} />
-        <StatTile label={t("kpi.instrumentsTracked")} value={String(quoteList.length)} />
+      <section className="rounded-lg border border-border-hairline bg-surface-1 p-4">
+        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-sm font-semibold text-text-primary">{t("fp.chart.title")}</h2>
+          <Link href="/history" className="text-xs font-medium text-[var(--series-1)] hover:underline">
+            {t("fp.chart.more")}
+          </Link>
+        </div>
+        {history && (history.daily.weekly?.length || history.daily.monthly?.length) ? (
+          <TimeLineChart
+            series={[toTimeSeries(t, "weekly", history.daily.weekly), toTimeSeries(t, "monthly", history.daily.monthly)]}
+            formatValue={price}
+            formatAxis={(v) => formatCompact(v)}
+            monthTick={(j) => monthTick(t, j)}
+            ariaLabel={t("fp.chart.title")}
+            provisionalLabel={t("source.tsetmc")}
+          />
+        ) : (
+          <EmptyState title={history ? t("common.noData") : t("common.loading")} />
+        )}
+        <p className="mt-2 text-xs text-text-muted">{t("fp.chart.note")}</p>
       </section>
 
-      <section className="rounded-lg border border-border-hairline bg-surface-1 p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="ltr-content text-sm font-semibold text-text-primary">
-            {selectedQuote
-              ? [quoteDisplayName(selectedQuote), selectedQuote.source_id, selectedQuote.source_symbol].filter(Boolean).join(" · ")
-              : t("chart.defaultTitle")}
-          </h2>
-          <span className="text-xs text-text-muted">{t("chart.last7days")}</span>
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-sm font-semibold text-text-primary">{t("fp.board.title", { day: board?.jalali ?? "—" })}</h2>
+          {provisionalBoard && <p className="text-xs text-[var(--status-warning)]">{t("fp.board.provisional")}</p>}
         </div>
-        {history && history.points.length >= 2 ? (
-          <PriceChart points={history.points} seriesLabel={selectedQuote?.source_symbol ?? "price"} />
+        {board && board.rows.length > 0 ? (
+          <ContractsTable rows={board.rows} />
         ) : (
-          <EmptyState title={t("chart.noData.title")} detail={t("chart.noData.detail")} />
+          <EmptyState title={board ? t("common.noData") : t("common.loading")} />
         )}
       </section>
 
-      <section className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="min-w-0 lg:col-span-2">
-          <h2 className="mb-3 text-sm font-semibold text-text-primary">{t("quotes.title")}</h2>
-          <QuotesTable quotes={quoteList} selected={effectiveSelectedKey} onSelect={setSelectedKey} />
-        </div>
-        <div className="min-w-0">
-          <h2 className="mb-3 text-sm font-semibold text-text-primary">{t("sourceHealth.title")}</h2>
-          <SourceHealthPanel sources={marketStatus?.sources ?? []} />
+      <section>
+        <h2 className="mb-3 text-sm font-semibold text-text-primary">{t("fp.glance.title")}</h2>
+        {!overviewRaw ? (
+          <EmptyState title={t("fp.glance.empty.title")} detail={t("fp.glance.empty.detail")} />
+        ) : (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {glance.map((g) => (
+              <StatTile key={g.label} label={t(g.label)} value={g.value} />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-sm font-semibold text-text-primary">{t("fp.book.title")}</h2>
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <BestLimitsTable title={t("fp.book.demand")} quotes={quotes} side="DEMAND" />
+          <BestLimitsTable title={t("fp.book.supply")} quotes={quotes} side="SUPPLY" />
         </div>
       </section>
     </div>

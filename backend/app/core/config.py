@@ -18,7 +18,7 @@ _ENV_FILES = (_BACKEND_DIR.parent / ".env", _BACKEND_DIR / ".env")
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=_ENV_FILES, env_file_encoding="utf-8", extra="ignore")
 
-    APP_NAME: str = "Iranian Electricity Market Intelligence Dashboard"
+    APP_NAME: str = "Iran Free Power Market Dashboard"
     ENV: str = "development"
     LOG_LEVEL: str = "INFO"
 
@@ -30,14 +30,15 @@ class Settings(BaseSettings):
     # (confirmed by inspecting its JS bundle - see docs/DATA_SOURCES.md).
     # newsite.iee.ir itself only serves the SPA shell, not JSON.
     IEE_NEW_BASE_URL: str = "https://webapi.iee.ir/api"
-    IEE_OLD_BASE_URL: str = "https://oldsite.iee.ir"
 
     POLL_INTERVAL_ACTIVE: float = 5.0
     POLL_INTERVAL_IDLE: float = 60.0
-    # Floor for IEE specifically: its WAF answered ~1-in-8 cycles with 403
-    # when polled every 5s (3 requests/cycle) on 2026-10-11. TSETMC showed
-    # no such throttling and keeps POLL_INTERVAL_ACTIVE.
-    IEE_MIN_POLL_INTERVAL: float = 15.0
+    # IEE is the Free Power history (final daily figures, published with a
+    # delay), so it is read every 15 minutes - not polled like a live feed.
+    # Its WAF answered ~1-in-8 requests with 403 when polled every 5s on
+    # 2026-10-11. A failed sync is retried sooner.
+    IEE_SYNC_INTERVAL_SECONDS: float = 900.0
+    IEE_RETRY_INTERVAL_SECONDS: float = 120.0
     MARKET_ACTIVE_HOURS_START: int = 9
     MARKET_ACTIVE_HOURS_END: int = 15
 

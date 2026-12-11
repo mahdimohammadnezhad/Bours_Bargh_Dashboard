@@ -33,5 +33,10 @@ data/raw/
 *.db-shm
 *.db.bak*
 
+# Static site publishing: FTP password, log, and the exported data
+scripts/publish_static.ini
+scripts/publish_static.log
+static_site/data/
+
 # Local Claude Code settings
 .claude/settings.local.json

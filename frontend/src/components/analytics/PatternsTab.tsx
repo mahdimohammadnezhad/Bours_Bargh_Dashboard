@@ -4,10 +4,10 @@ import { EmptyState } from "@/components/EmptyState";
 import { StatTile } from "@/components/StatTile";
 import { DivergingColumns } from "@/components/charts/DivergingColumns";
 import { api } from "@/lib/api";
-import type { Market } from "@/lib/types";
-import { formatInt } from "@/lib/format";
+import type { Series } from "@/lib/types";
+import { formatInt, jalaliDate } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
-import { MarketScope, SectionCard, degrees, isolate, monthName, price, signedPct, useEndpoint, reasonText } from "./common";
+import { SeriesScope, SectionCard, degrees, isolate, monthName, price, signedPct, useEndpoint, reasonText } from "./common";
 
 const FEATURE_ORDER = [
   "momentum_20d_pct",
@@ -23,9 +23,9 @@ function tempBinLabel(low: number, high: number): string {
   return `${low}–${high}`;
 }
 
-export function PatternsTab({ market }: { market: Market }) {
+export function PatternsTab({ series }: { series: Series }) {
   const { t, lang } = useI18n();
-  const { data, error } = useEndpoint(() => api.patterns(market));
+  const { data, error } = useEndpoint(() => api.patterns(series));
   // Reading direction decides which way "from -> to" points.
   const arrow = lang === "fa" ? "←" : "→";
   const listSep = lang === "fa" ? "، " : ", ";
@@ -49,9 +49,9 @@ export function PatternsTab({ market }: { market: Market }) {
 
   return (
     <div className="flex flex-col gap-6">
-      <MarketScope series={data.series} />
+      <SeriesScope series={data.series} />
 
-      <SectionCard title={t("pt.current.title", { date: data.current_day ?? "—" })}>
+      <SectionCard title={t("pt.current.title", { date: jalaliDate(data.current_day) })}>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {FEATURE_ORDER.map((key) => (
             <StatTile key={key} label={t(`pt.feat.${key}` as TranslationKey)} value={featureValue(key, data.current_features[key])} />
@@ -60,6 +60,11 @@ export function PatternsTab({ market }: { market: Market }) {
       </SectionCard>
 
       <SectionCard title={t("pt.seasonal.title")} note={t("pt.seasonal.note", { years: data.seasonal_years.join(listSep) })}>
+        {data.seasonal_years.length < 2 && (
+          <p className="mb-3 rounded-md border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/10 px-3 py-2 text-xs text-text-primary">
+            ⚠ {t("pt.seasonal.oneYear", { n: data.seasonal_years.length })}
+          </p>
+        )}
         <DivergingColumns
           items={data.seasonal.map((m) => ({
             key: String(m.month),
@@ -164,7 +169,7 @@ export function PatternsTab({ market }: { market: Market }) {
           </div>
         </SectionCard>
 
-        <SectionCard title={t("pt.weekday.title")} note={t("pt.weekday.note", { since: data.weekday_since ?? "—" })}>
+        <SectionCard title={t("pt.weekday.title")} note={t("pt.weekday.note", { since: jalaliDate(data.weekday_since) })}>
           <div className="overflow-x-auto rounded-md border border-border-hairline">
             <table className="w-full min-w-[320px] border-collapse text-sm">
               <thead>

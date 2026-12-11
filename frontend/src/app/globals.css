@@ -47,9 +47,15 @@ html[dir="rtl"] {
 /* Numbers and source/symbol identifiers stay LTR even inside an RTL page -
    this matches how Persian financial sites present tickers/figures, and
    avoids bidi algorithm reordering digits or English symbol names. */
-.tabular-nums,
-.ltr-content {
+.ltr-content,
+span.tabular-nums,
+text.tabular-nums {
   direction: ltr;
+  unicode-bidi: isolate;
+}
+/* On a block (cell, paragraph) LTR would also flip its alignment away
+   from its column header; isolating keeps the digits intact in place. */
+.tabular-nums {
   unicode-bidi: isolate;
 }
 

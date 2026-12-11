@@ -21,7 +21,8 @@ async def market_ws(websocket: WebSocket, db: AsyncSession = Depends(get_db)) ->
     # that needs to swap the DB session per-request in the future.
     await ws_manager.connect(websocket)
     try:
-        rows = await get_latest_quotes(db)
+        # Live board only (TSETMC); history is served by /api/history.
+        rows = await get_latest_quotes(db, source_id="tsetmc")
         await ws_manager.send_to(
             websocket,
             {

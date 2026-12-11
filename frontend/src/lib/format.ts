@@ -33,6 +33,27 @@ export function formatPercent(value: number | null | undefined): string {
   return `${sign}${value.toFixed(2)}%`;
 }
 
+const persianCalendar = new Intl.DateTimeFormat("en-US-u-ca-persian-nu-latn", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  timeZone: "UTC",
+});
+
+/** "2026-11-11" -> "1405/08/20" (a calendar day, so no timezone shift). */
+export function jalaliDate(isoDay: string | null | undefined): string {
+  if (!isoDay) return "—";
+  const date = new Date(`${isoDay.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return "—";
+  const parts = Object.fromEntries(persianCalendar.formatToParts(date).map((p) => [p.type, p.value]));
+  return `${parts.year}/${parts.month}/${parts.day}`;
+}
+
+/** ISO day (YYYY-MM-DD) of a Date in UTC. */
+export function isoDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
 type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
 
 export function formatRelativeTime(iso: string | null | undefined, nowMs: number, t: Translate): string {

@@ -1,35 +1,21 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
-from app.collectors.base import NormalizedQuote
 from app.models.market import WeatherDaily
-from app.services.historical_ingestion import DAILY_SERIES, POWER_BASELOAD_SYMBOL, SOURCE_ID
-from app.services.market_service import upsert_quote
+from app.services.free_power import upsert_trades
 from app.services.weather import ARCHIVE_SOURCE, FORECAST_SOURCE, LOCATION
+from tests.factories import MONTHLY, trade
 from tests.test_forecast import synthetic_market
 
-FREE_FORWARD_SYMBOL = DAILY_SERIES["free_forward"].symbol
 
-
-async def _seed(db_session, symbol: str = POWER_BASELOAD_SYMBOL, keep_days: int | None = None) -> None:
-    """keep_days: only the last N calendar days of prices (a young market)."""
+async def _seed(db_session, keep_days: int | None = None) -> None:
+    """A synthetic Free Power history as monthly-contract trading days.
+    keep_days: only the last N calendar days of prices (a young market)."""
     rows, temps, today = synthetic_market()
     if keep_days is not None:
         rows = [r for r in rows if r[0] > today - timedelta(days=keep_days)]
-    for d, price, value, kwh in rows:
-        await upsert_quote(
-            db_session,
-            NormalizedQuote(
-                source_id=SOURCE_ID,
-                source_symbol=symbol,
-                observed_at=datetime(d.year, d.month, d.day, tzinfo=timezone.utc),
-                last_price=price,
-                value=value,
-                volume=kwh,
-                transaction_count=10,
-            ),
-        )
+    await upsert_trades(db_session, [trade(MONTHLY, d, price, volume=kwh / 720) for d, price, _, kwh in rows])
     for d, t in temps.items():
         forecast = d > today
         db_session.add(
@@ -53,20 +39,20 @@ async def test_empty_database_reports_insufficient_data(client, path):
 
 
 @pytest.mark.asyncio
-async def test_unknown_market_is_rejected(client):
-    response = await client.get("/api/analytics/forecast", params={"market": "nonsense"})
+@pytest.mark.parametrize("series", ["nonsense", "power", "free_physical"])
+async def test_only_free_power_series_are_accepted(client, series):
+    response = await client.get("/api/analytics/forecast", params={"series": series})
     assert response.status_code == 422
 
 
 @pytest.mark.asyncio
-async def test_main_power_market_forecast_patterns_and_recommendations(client, db_session):
+async def test_long_history_forecast_patterns_and_recommendations(client, db_session):
     await _seed(db_session)
-    params = {"market": "power"}
+    params = {"series": "monthly"}
 
     forecast = (await client.get("/api/analytics/forecast", params=params)).json()
     assert forecast["status"] == "ok"
-    assert forecast["series"]["symbol"] == POWER_BASELOAD_SYMBOL
-    assert forecast["series"]["market"] == "power"
+    assert forecast["series"]["series"] == "monthly"
     assert forecast["monthly"]["status"] == "ok"
     assert len(forecast["monthly"]["points"]) == 6
     monthly_models = {s["model"] for s in forecast["monthly"]["validation"]["scores"]}
@@ -89,16 +75,19 @@ async def test_main_power_market_forecast_patterns_and_recommendations(client, d
     assert rec["signal"] in {"upward_pressure", "downward_pressure", "mixed"}
     assert rec["evidence"]
 
+    # Only monthly contracts were seeded: the weekly series has nothing yet.
+    weekly = (await client.get("/api/analytics/forecast", params={"series": "weekly"})).json()
+    assert weekly["status"] == "insufficient_data"
+
 
 @pytest.mark.asyncio
-async def test_free_power_is_the_default_and_handles_its_short_history(client, db_session):
-    # ~1.5 years of Free Power: a daily forecast and patterns are possible, a
-    # validated monthly outlook is not - that must be said, not faked.
-    await _seed(db_session, symbol=FREE_FORWARD_SYMBOL, keep_days=560)
+async def test_all_contracts_is_the_default_and_handles_a_short_history(client, db_session):
+    # ~1.5 years, like Free Power: a daily forecast and patterns are possible,
+    # a validated monthly outlook is not - that must be said, not faked.
+    await _seed(db_session, keep_days=560)
 
     forecast = (await client.get("/api/analytics/forecast")).json()
-    assert forecast["series"]["market"] == "free_forward"
-    assert forecast["series"]["symbol"] == FREE_FORWARD_SYMBOL
+    assert forecast["series"]["series"] == "all"
     assert forecast["daily"]["status"] == "ok"
     assert forecast["monthly"]["status"] == "insufficient_data"
     assert forecast["monthly"]["points"] == []

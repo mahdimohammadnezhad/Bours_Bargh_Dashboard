@@ -44,7 +44,8 @@ async def client(db_session, monkeypatch):
     monkeypatch.setattr(main_module, "init_db", _noop)
     monkeypatch.setattr(main_module.collector_manager, "start", _noop)
     monkeypatch.setattr(main_module.collector_manager, "stop", _noop)
-    monkeypatch.setattr(main_module, "maybe_run_historical_backfill", _noop)
+    monkeypatch.setattr(main_module, "maybe_run_background_refresh", _noop)
+    monkeypatch.setattr(main_module, "seed_free_power", _noop)
 
     async def _override_get_db():
         yield db_session

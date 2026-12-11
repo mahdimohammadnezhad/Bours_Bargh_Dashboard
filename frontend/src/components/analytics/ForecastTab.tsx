@@ -5,12 +5,13 @@ import { EmptyState } from "@/components/EmptyState";
 import { StatTile } from "@/components/StatTile";
 import { BandLineChart, ROTATED_LABEL_EXTRA, type BandPoint } from "@/components/charts/BandLineChart";
 import { api } from "@/lib/api";
-import type { Market } from "@/lib/types";
+import type { Series } from "@/lib/types";
 import { formatCompact } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { SERIES_COLOR } from "@/lib/series";
 import type { Contributions, ForecastResponse } from "@/lib/types";
 import {
-  MarketScope,
+  SeriesScope,
   ModelPicker,
   ModelTable,
   SectionCard,
@@ -27,25 +28,34 @@ import {
 } from "./common";
 
 const DRIVERS: (keyof Contributions)[] = ["drift", "season", "temperature", "nowruz"];
+// Backend MONTHLY_MIN_TRAINING_MONTHS: enough years to learn and test seasonality.
+const MONTHLY_MIN_MONTHS = 36;
 
 function shortMonth(t: ReturnType<typeof useI18n>["t"], year: number, month: number): string {
   return `${monthName(t, month)} ${String(year).slice(2)}`;
 }
 
-export function ForecastTab({ market }: { market: Market }) {
+export function ForecastTab({ series }: { series: Series }) {
   const { t } = useI18n();
-  const { data, error } = useEndpoint(() => api.forecast(market));
+  const { data, error } = useEndpoint(() => api.forecast(series));
 
   if (error) return <EmptyState title={t("fc.failed")} detail={error} />;
   if (!data) return <EmptyState title={t("analytics.loading")} />;
   if (data.status !== "ok") {
-    return <EmptyState title={t("fc.failed")} detail={t("fc.insufficient", { reason: reasonText(t, data.monthly.reason) })} />;
+    return (
+      <EmptyState
+        title={t("fc.failed")}
+        detail={t("fc.insufficient", { reason: reasonText(t, data.daily.reason ?? data.monthly.reason) })}
+      />
+    );
   }
+  const color = SERIES_COLOR[series];
   return (
     <div className="flex flex-col gap-6">
-      <MarketScope series={data.series} />
-      <MonthlySection data={data} />
-      <ShortTermSection data={data} />
+      <SeriesScope series={data.series} />
+      {/* What exists for a young market first: the 14-day forecast. */}
+      <ShortTermSection data={data} color={color} />
+      <MonthlySection data={data} color={color} />
       <SectionCard title={t("fc.caveats.title")}>
         <ul className="list-inside list-disc space-y-1 text-xs text-text-secondary">
           <li>{t("fc.caveat.1")}</li>
@@ -58,7 +68,7 @@ export function ForecastTab({ market }: { market: Market }) {
   );
 }
 
-function MonthlySection({ data }: { data: ForecastResponse }) {
+function MonthlySection({ data, color }: { data: ForecastResponse; color: string }) {
   const { t } = useI18n();
   // Next month by default; months 2-6 on request (wider uncertainty).
   const [showAll, setShowAll] = useState(false);
@@ -66,7 +76,15 @@ function MonthlySection({ data }: { data: ForecastResponse }) {
   const [chosenModel, setChosenModel] = useState<string | null>(null);
   const m = data.monthly;
   if (m.status !== "ok" || !m.origin_label || m.origin_price === null || !m.validation) {
-    return <EmptyState title={t("fc.title.monthly")} detail={t("fc.insufficient", { reason: reasonText(t, m.reason) })} />;
+    // A short note, not a big empty block: for Free Power this is expected.
+    return (
+      <SectionCard title={t("fc.title.nextMonth")}>
+        <p className="text-sm text-text-secondary">{reasonText(t, m.reason)}</p>
+        {m.reason === "price_history" && (
+          <p className="mt-1 text-xs text-text-muted">{t("fc.monthly.progress", { have: m.months_used, need: MONTHLY_MIN_MONTHS })}</p>
+        )}
+      </SectionCard>
+    );
   }
   const validation = m.validation;
   // "Best" depends on what is shown: next-month error, or the 1-6 month average.
@@ -155,7 +173,7 @@ function MonthlySection({ data }: { data: ForecastResponse }) {
       <div className="mt-5">
         <BandLineChart
           points={pricePoints}
-          color="var(--series-1)"
+          color={color}
           formatValue={price}
           formatAxis={(v) => formatCompact(v)}
           legend={{ observed: t("fc.chart.observed"), projected: t("fc.chart.forecast"), band: t("fc.chart.band") }}
@@ -170,7 +188,7 @@ function MonthlySection({ data }: { data: ForecastResponse }) {
         <p className="mb-1 text-xs font-medium text-text-secondary">{t("fc.chart.temp")}</p>
         <BandLineChart
           points={tempPoints}
-          color="var(--series-2)"
+          color="var(--series-4)"
           height={160 + ROTATED_LABEL_EXTRA}
           formatValue={deg}
           formatAxis={(v) => isolate(`${Math.round(v)}°`)}
@@ -248,7 +266,7 @@ function MonthlySection({ data }: { data: ForecastResponse }) {
   );
 }
 
-function ShortTermSection({ data }: { data: ForecastResponse }) {
+function ShortTermSection({ data, color }: { data: ForecastResponse; color: string }) {
   const { t } = useI18n();
   const [chosenModel, setChosenModel] = useState<string | null>(null);
   const d = data.daily;
@@ -263,6 +281,9 @@ function ShortTermSection({ data }: { data: ForecastResponse }) {
     ...recent.map((h) => ({ key: h.day, label: h.jalali.slice(5), value: h.price })),
     ...modelPoints.map((p) => ({ key: p.day, label: p.jalali.slice(5), value: p.price, low: p.low, high: p.high, projected: true })),
   ];
+  const lastHistory = data.history[data.history.length - 1];
+  const end = modelPoints[modelPoints.length - 1];
+  const activeScore = d.validation.scores.find((s) => s.model === activeModel);
 
   return (
     <SectionCard
@@ -273,12 +294,29 @@ function ShortTermSection({ data }: { data: ForecastResponse }) {
           : t("fc.short.note.model", { model: t(`fc.model.${best}` as TranslationKey) })
       }
     >
+      <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <StatTile label={t("fc.lastPrice")} value={price(data.last_price)} unit={t("analytics.unit")} delta={lastHistory?.jalali ?? null} />
+        {end && (
+          <StatTile
+            label={t("fc.short.endRange", { day: end.jalali })}
+            value={`${price(end.low)} – ${price(end.high)}`}
+            delta={t("fc.short.endCenter", { price: price(end.price) })}
+          />
+        )}
+        {activeScore && (
+          <StatTile
+            label={t("fc.short.modelError", { model: t(`fc.model.${activeModel}` as TranslationKey) })}
+            value={isolate(`${activeScore.mape.toFixed(1)}%`)}
+            delta={t("fc.short.modelErrorNote")}
+          />
+        )}
+      </div>
       <div className="mb-4">
         <ModelPicker validation={d.validation} active={activeModel} best={best} onChange={setChosenModel} />
       </div>
       <BandLineChart
         points={points}
-        color="var(--series-1)"
+        color={color}
         height={200}
         formatValue={price}
         formatAxis={(v) => formatCompact(v)}

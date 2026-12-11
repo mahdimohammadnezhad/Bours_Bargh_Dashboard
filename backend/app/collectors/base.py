@@ -2,7 +2,7 @@ import asyncio
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -41,6 +41,28 @@ class NormalizedQuote:
 
 
 @dataclass
+class DailyTrade:
+    """One Free Power contract's trading on one day (-> FreePowerDaily).
+
+    `source` is "iee" (final figures) or "tsetmc" (live, provisional); see
+    app/services/free_power.py for how the two are merged.
+    """
+
+    symbol: str
+    trade_date: date
+    price: float
+    volume: float
+    trades: int
+    source: str
+    min_price: float | None = None
+    max_price: float | None = None
+    last_price: float | None = None
+    energy_kwh: float | None = None  # derived from the contract's delivery hours when absent
+    value: float | None = None  # derived as price x energy_kwh when absent
+    contract_name: str | None = None
+
+
+@dataclass
 class CollectorState:
     status: str = "unknown"  # healthy | degraded | down | not_configured
     consecutive_failures: int = 0
@@ -54,12 +76,16 @@ class CollectorState:
     # persisted for it, so a re-observed but unchanged quote isn't stored
     # or broadcast again (see market_service.record_cycle).
     last_persisted: dict[str, tuple[datetime, str]] = field(default_factory=dict)
+    # Fingerprint of the last stored batch of daily trades, so an unchanged
+    # board isn't rewritten (and re-announced) every cycle.
+    last_trades_fingerprint: str | None = None
 
 
 @dataclass
 class CycleResult:
     status: str  # success | error | skipped | not_configured
     quotes: list[NormalizedQuote] = field(default_factory=list)
+    trades: list[DailyTrade] = field(default_factory=list)
     http_status: int | None = None
     latency_ms: float | None = None
     error_message: str | None = None
@@ -86,6 +112,11 @@ class BaseCollector(ABC):
     @abstractmethod
     def parse(self, raw: object) -> list[NormalizedQuote]:
         """Turn a raw payload into normalized quotes. Must not raise on a single bad field."""
+
+    def parse_trades(self, raw: object) -> list[DailyTrade]:
+        """Daily per-contract Free Power trading found in the payload, if any
+        (stored in free_power_daily). Must not raise on a single bad row."""
+        return []
 
     def _circuit_is_open(self) -> bool:
         if self.state.circuit_open_until is None:
@@ -147,12 +178,13 @@ class BaseCollector(ABC):
 
         try:
             quotes = [q for q in self.parse(raw) if q.is_valid()]
+            trades = [t for t in self.parse_trades(raw) if t.price > 0 and t.volume >= 0]
         except Exception as exc:  # noqa: BLE001
             self._record_failure(exc, http_status)
             return CycleResult(status="error", http_status=http_status, latency_ms=latency_ms, error_message=str(exc))
 
         self._record_success()
-        return CycleResult(status="success", quotes=quotes, http_status=http_status, latency_ms=latency_ms)
+        return CycleResult(status="success", quotes=quotes, trades=trades, http_status=http_status, latency_ms=latency_ms)
 
     def _backoff_delay(self, attempt: int) -> float:
         base = settings.BACKOFF_BASE_SECONDS * (2**attempt)

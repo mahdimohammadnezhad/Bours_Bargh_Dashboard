@@ -1,20 +1,20 @@
 """TSETMC Energy Exchange (electricity) collector - Free Power ("برق آزاد") market.
 
+The live half of the Free Power dataset: what is trading right now. IEE
+supplies the history of the same contracts (iee_collector.py); the two are
+merged per contract and day in app/services/free_power.py.
+
 VERIFIED against live responses - endpoints and parameters were captured
 via real browser network traffic (Playwright + network interception) while
-navigating tsetmc.ir's "بورس انرژی ایران" > "برق آزاد" tab, not guessed
-and not read from a JS bundle this time. See docs/DATA_SOURCES.md for the
-full investigation notes and sample payloads.
+navigating tsetmc.ir's "بورس انرژی ایران" > "برق آزاد" tab. See
+docs/DATA_SOURCES.md for the investigation notes and sample payloads.
 
-Key correction from an earlier version of this collector: `flow=64` (used
-before) is TSETMC's general "Power" board, not the Free electricity market
-the dashboard is actually meant to track. The real "برق آزاد" tab uses
-**flow=60** throughout - confirmed by the fact that flow=60's aggregate
-numbers from `GetPowerOverview` match a specific contract's own
-`GetClosingPriceInfo` numbers exactly on days when only one contract
-traded (both showed qTotCap=2,973,600,000 for 2026-09-05).
+`flow=60` is the Free electricity market (flow=64 is TSETMC's general
+"Power" board) - confirmed by flow=60's aggregate numbers from
+`GetPowerOverview` matching a specific contract's own `GetClosingPriceInfo`
+numbers exactly on days when only one contract traded.
 
-Four endpoints, all under {base} = https://cdn.tsetmc.com/api:
+Endpoints, all under {base} = https://cdn.tsetmc.com/api:
 
     GET /Energy/GetPowerOverview/60
         -> {"powerOverview": {"totalCount", "totalValue", "mazadCount",
@@ -29,27 +29,18 @@ Four endpoints, all under {base} = https://cdn.tsetmc.com/api:
              "pMeDem", "qTitMeDem", "zOrdMeDem",   (demand/buy side)
              "pMeOf", "qTitMeOf", "zOrdMeOf",       (offer/sell side)
              "val"}, ...]}
-        "برترین قیمت تقاضا - بار پایه" (EnergyPowerBuy) and
-        "برترین قیمت عرضه - بار پایه" (EnergyPowerSell). The trailing
-        `/0` is `loadType=0`, confirmed to mean "بار پایه" (base load) -
-        every row's `powerInstrumentDate.loadType` came back 0. Only the
-        Dem fields are populated on Buy rows and only the Of fields on
-        Sell rows in practice; the other side's fields come back zeroed
-        rather than absent.
+        Best bids ("برترین قیمت تقاضا - بار پایه") and offers ("برترین قیمت
+        عرضه - بار پایه"); the trailing `/0` is loadType 0 = base load.
 
-    GET /Instrument/GetInstrumentInfo/{insCode}
     GET /ClosingPrice/GetClosingPriceInfo/{insCode}
-        Per-contract current snapshot, called once a live insCode is
-        known from the two endpoints above - confirms Energy contracts
-        have real TSETMC insCodes usable against the *general*
-        (non-Energy) instrument/closing-price API family, not just the
-        Energy-specific one.
+        Per-contract day so far: pClosing (volume-weighted price), pDrCotVal
+        (last trade), priceMin/priceMax, zTotTran (trades), qTotTran5J
+        (MW traded) and finalLastDate (the trading day these figures are
+        for - yesterday's until today's first trade).
 
-Historical daily OHLC-style data per contract
-(`ClosingPrice/GetClosingPriceDailyList/{insCode}/{n}`) is fetched
-separately by `backfill_tsetmc_contract_history` in
-app/services/historical_ingestion.py, once per newly-seen insCode - not
-every cycle, since it returns many days of history at once.
+Not used: `GetClosingPriceDailyList/{insCode}` (per-contract daily history).
+TSETMC reuses insCodes for later contracts, so that history mixes in other
+contracts' days under the new symbol; IEE's report is the history instead.
 """
 
 from datetime import datetime, timezone
@@ -57,16 +48,15 @@ from typing import Any
 
 import httpx
 
-from app.collectors.base import BaseCollector, NormalizedQuote
+from app.collectors.base import BaseCollector, DailyTrade, NormalizedQuote
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.services.free_power import tsetmc_trade
+from app.services.weather import tehran_today
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-# 60 = the "flow" id the production tsetmc.ir frontend uses specifically
-# for the Free ("آزاد") power market tab - see module docstring. This is
-# distinct from flow=64 (general "Power" board).
 FREE_POWER_FLOW_ID = 60
 BEST_LIMITS_TOP = 4
 BASE_LOAD_TYPE = 0
@@ -79,16 +69,9 @@ _HEADERS = {
 
 class TSETMCCollector(BaseCollector):
     source_id = "tsetmc"
-    name = "TSETMC Energy Exchange"
+    name = "TSETMC — Free Power live board"
     base_url = settings.TSETMC_BASE_URL
     configured = True
-
-    def __init__(self) -> None:
-        super().__init__()
-        # insCodes we've already kicked off a one-time history backfill
-        # for, so a cycle that keeps seeing the same handful of contracts
-        # doesn't refetch their whole daily history every 5-8 seconds.
-        self.known_ins_codes: set[str] = set()
 
     async def fetch_raw(self, client: httpx.AsyncClient) -> Any:
         overview = await self._get(client, f"/Energy/GetPowerOverview/{FREE_POWER_FLOW_ID}")
@@ -99,37 +82,14 @@ class TSETMCCollector(BaseCollector):
             client, f"/BestLimits/GetBestLimitsTopPower/EnergyPowerSell/{FREE_POWER_FLOW_ID}/{BEST_LIMITS_TOP}/{BASE_LOAD_TYPE}"
         )
 
-        ins_codes = self._extract_ins_codes(demand) | self._extract_ins_codes(supply)
         contracts: dict[str, Any] = {}
-        for ins_code in ins_codes:
+        for ins_code in self._extract_ins_codes(demand) | self._extract_ins_codes(supply):
             try:
                 contracts[ins_code] = await self._get(client, f"/ClosingPrice/GetClosingPriceInfo/{ins_code}")
             except httpx.HTTPError as exc:
                 logger.warning("tsetmc: GetClosingPriceInfo failed for %s: %s", ins_code, exc)
 
-        # First time we've ever seen a contract: pull its daily history too
-        # (not every cycle - that would refetch the same weeks of history
-        # every 5-8s). These land in `parse()` as ordinary historical
-        # NormalizedQuotes under the same symbol as the live quote, since
-        # they're the same instrument's timeline at different points.
-        new_ins_codes = ins_codes - self.known_ins_codes
-        self.known_ins_codes |= ins_codes
-        daily_history: dict[str, Any] = {}
-        for ins_code in new_ins_codes:
-            try:
-                daily_history[ins_code] = await self._get(
-                    client, f"/ClosingPrice/GetClosingPriceDailyList/{ins_code}/2000"
-                )
-            except httpx.HTTPError as exc:
-                logger.warning("tsetmc: GetClosingPriceDailyList failed for %s: %s", ins_code, exc)
-
-        return {
-            "overview": overview,
-            "demand": demand,
-            "supply": supply,
-            "contracts": contracts,
-            "daily_history": daily_history,
-        }
+        return {"overview": overview, "demand": demand, "supply": supply, "contracts": contracts}
 
     async def _get(self, client: httpx.AsyncClient, path: str) -> Any:
         response = await client.get(f"{self.base_url}{path}", timeout=settings.HTTP_TIMEOUT_SECONDS, headers=_HEADERS)
@@ -157,6 +117,12 @@ class TSETMCCollector(BaseCollector):
                 mapping[row["insCode"]] = symbol
         return mapping
 
+    def _symbol_map(self, raw: dict) -> dict[str, str]:
+        # energySymbol (e.g. "DDP00PFBEXW050621") is the identifier IEE's
+        # statistics use for the same contract, so it is what both sources
+        # are merged on - not TSETMC's opaque insCode.
+        return {**self._extract_symbol_map(raw.get("demand")), **self._extract_symbol_map(raw.get("supply"))}
+
     def parse(self, raw: Any) -> list[NormalizedQuote]:
         if not isinstance(raw, dict):
             return []
@@ -166,28 +132,34 @@ class TSETMCCollector(BaseCollector):
         if overview is not None:
             quotes.append(overview)
 
-        # energySymbol (e.g. "DDP00PFBEXW050621") is the same identifier
-        # IEE's own statistics use for this exact contract (confirmed by
-        # cross-checking a live capture from both sites on 2026-09-05) -
-        # using it instead of the opaque insCode makes the two sources'
-        # data directly comparable per-symbol, which insCode alone would
-        # not. Derived here (not precomputed in fetch_raw) so parse() stays
-        # a pure function of its input, testable without extra plumbing.
-        symbol_map = {**self._extract_symbol_map(raw.get("demand")), **self._extract_symbol_map(raw.get("supply"))}
-
         quotes.extend(self._parse_best_limits(raw.get("demand"), side="DEMAND"))
         quotes.extend(self._parse_best_limits(raw.get("supply"), side="SUPPLY"))
-        quotes.extend(self._parse_contracts(raw.get("contracts"), symbol_map))
-        quotes.extend(self._parse_daily_history(raw.get("daily_history"), symbol_map))
-
+        quotes.extend(self._parse_contracts(raw.get("contracts"), self._symbol_map(raw)))
         return quotes
+
+    def parse_trades(self, raw: Any) -> list[DailyTrade]:
+        """Each listed contract's trading day from its closing-price info."""
+        if not isinstance(raw, dict) or not isinstance(raw.get("contracts"), dict):
+            return []
+        symbol_map = self._symbol_map(raw)
+        today = tehran_today()
+        trades: list[DailyTrade] = []
+        for ins_code, payload in raw["contracts"].items():
+            info = payload.get("closingPriceInfo") if isinstance(payload, dict) else None
+            symbol = symbol_map.get(ins_code)
+            if not isinstance(info, dict) or not symbol:
+                continue
+            try:
+                trade = tsetmc_trade(symbol, info, today)
+            except Exception as exc:  # noqa: BLE001 - one bad contract must not drop the rest
+                logger.warning("tsetmc: skipping unparseable trade for %s: %s", symbol, exc)
+                continue
+            if trade is not None:
+                trades.append(trade)
+        return trades
 
     @staticmethod
     def _contract_symbol(ins_code: str, symbol_map: dict[str, str]) -> str:
-        # Prefer the human-readable, cross-source energySymbol; fall back
-        # to the insCode if a map entry is missing (e.g. daily_history for
-        # a contract fetched in an earlier cycle whose symbol_map entry
-        # wasn't carried over - still correct, just less readable).
         return symbol_map.get(ins_code) or f"INSCODE_{ins_code}"
 
     def _parse_overview(self, raw: Any) -> NormalizedQuote | None:
@@ -200,9 +172,6 @@ class TSETMCCollector(BaseCollector):
         #   f60_MarketActivityQTotCap /
         #   f60_MarketActivityZTotTran   -> Free power forward ("سلف") trades
         #   dggPlus60_MarketActivityQTotCap -> total = physical + forward
-        # So the market total is dggPlus60 and the trade count is both counts
-        # added: 2026-10-11 had 265B / 7 trades all forward (physical 0),
-        # 2026-10-21 had 95.98B / 3 trades all physical (forward 0).
         total_field = f"dggPlus{FREE_POWER_FLOW_ID}_MarketActivityQTotCap"
         if total_field not in overview:
             return None
@@ -276,9 +245,6 @@ class TSETMCCollector(BaseCollector):
         observed_at = datetime.now(timezone.utc)
         quotes: list[NormalizedQuote] = []
         for ins_code, payload in raw.items():
-            # known_ins_codes is updated authoritatively in fetch_raw (from
-            # every insCode seen in demand/supply, whether or not its
-            # closing-price fetch succeeded) - not duplicated here.
             info = payload.get("closingPriceInfo") if isinstance(payload, dict) else None
             if not isinstance(info, dict):
                 continue
@@ -309,51 +275,6 @@ class TSETMCCollector(BaseCollector):
                 continue
         return quotes
 
-    def _parse_daily_history(self, raw: Any, symbol_map: dict[str, str]) -> list[NormalizedQuote]:
-        if not isinstance(raw, dict):
-            return []
-        quotes: list[NormalizedQuote] = []
-        for ins_code, payload in raw.items():
-            days = payload.get("closingPriceDaily") if isinstance(payload, dict) else None
-            if not isinstance(days, list):
-                continue
-            for day in days:
-                if not isinstance(day, dict):
-                    continue
-                observed_at = self._parse_deven(day.get("dEven"))
-                if observed_at is None:
-                    continue
-                # The list has a row for every calendar day, traded or not.
-                # On no-trade days pClosing is a placeholder: 1 before the
-                # contract ever traded (1,515 of 1,792 rows stored by
-                # 2026-10-11), the previous close after. Storing those drew
-                # fake crashes to 1 Rial on the price chart, so only actual
-                # trading days are kept - matching IEE's own statistics.
-                if not self._to_int(day.get("zTotTran")):
-                    continue
-                try:
-                    quotes.append(
-                        NormalizedQuote(
-                            # Same symbol as the live contract quote in
-                            # _parse_contracts - this is that same
-                            # instrument's timeline, just older points.
-                            source_id=self.source_id,
-                            source_symbol=self._contract_symbol(ins_code, symbol_map),
-                            observed_at=observed_at,
-                            last_price=self._to_float(day.get("pClosing")),
-                            close_price=self._to_float(day.get("pDrCotVal")),
-                            price_change=self._to_float(day.get("priceChange")),
-                            volume=self._to_float(day.get("qTotTran5J")),
-                            value=self._to_float(day.get("qTotCap")),
-                            transaction_count=self._to_int(day.get("zTotTran")),
-                            raw=day,
-                        )
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("tsetmc: skipping unparseable daily history row for %s: %s", ins_code, exc)
-                    continue
-        return quotes
-
     @classmethod
     def _real_price(cls, value: Any) -> float | None:
         """TSETMC fills price fields with 1 when there is no price yet (e.g.
@@ -362,19 +283,6 @@ class TSETMCCollector(BaseCollector):
         placeholder as the reference would show an +8,500,000% change."""
         price = cls._to_float(value)
         return price if price is not None and price > 1 else None
-
-    @staticmethod
-    def _parse_deven(value: Any) -> datetime | None:
-        """TSETMC's `dEven` is a Gregorian date as an int, e.g. 20260902."""
-        if value is None:
-            return None
-        try:
-            text = str(int(value))
-            if len(text) != 8:
-                return None
-            return datetime(int(text[:4]), int(text[4:6]), int(text[6:8]), tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            return None
 
     @staticmethod
     def _to_float(value: Any) -> float | None:

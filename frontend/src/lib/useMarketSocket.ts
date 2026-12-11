@@ -28,6 +28,8 @@ interface MarketSocketState {
   quotes: Map<string, LiveQuote>;
   lastMessageAt: number | null;
   serverTime: string | null;
+  /** Bumped whenever stored Free Power trading changes - refetch board/charts on it. */
+  tradesVersion: number;
 }
 
 const MAX_BACKOFF_MS = 15000;
@@ -49,21 +51,12 @@ export function quoteKey(sourceId: string, sourceSymbol: string): string {
   return `${sourceId}:${sourceSymbol}`;
 }
 
-// Human-readable contract name where the source provides one (IEE trade
-// board rows: `contract`; TSETMC order-book rows: `title`), e.g.
-// "بارپايه ماهانه 14050801" - symbols like IEE_POWER_CONTRACT_6289... alone
-// don't tell a reader which contract they're looking at.
-export function quoteDisplayName(quote: LiveQuote): string | null {
-  const raw = quote.raw as { contract?: unknown; title?: unknown } | null | undefined;
-  const name = raw?.contract ?? raw?.title;
-  return typeof name === "string" && name ? name : null;
-}
-
 export function useMarketSocket(): MarketSocketState {
   const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
   const [quotes, setQuotes] = useState<Map<string, LiveQuote>>(new Map());
   const [lastMessageAt, setLastMessageAt] = useState<number | null>(null);
   const [serverTime, setServerTime] = useState<string | null>(null);
+  const [tradesVersion, setTradesVersion] = useState(0);
 
   const attemptRef = useRef(0);
   const socketRef = useRef<WebSocket | null>(null);
@@ -110,6 +103,10 @@ export function useMarketSocket(): MarketSocketState {
 
         setLastMessageAt(Date.now());
         setServerTime(message.server_time);
+        if (message.type === "trades") {
+          setTradesVersion((v) => v + 1);
+          return;
+        }
 
         setQuotes((prev) => {
           const next = new Map(prev);
@@ -155,5 +152,5 @@ export function useMarketSocket(): MarketSocketState {
     };
   }, []);
 
-  return { connectionState, quotes, lastMessageAt, serverTime };
+  return { connectionState, quotes, lastMessageAt, serverTime, tradesVersion };
 }

@@ -6,6 +6,21 @@ Status legend:
 - `UNVERIFIED` — a URL pattern or shape believed plausible but not confirmed by any means. Must not be trusted in production.
 - `UNKNOWN` — no information found at all.
 
+## What the dashboard uses now (1405/08)
+
+Only the Free Power (برق آزاد) forward base-load market, from two sources that are two views of the same contracts (same `energySymbol`, e.g. `DDP00PFBEXW050621` = weekly from 1405/06/21; `M` = monthly):
+
+| Source | Endpoint | Role | Stored in |
+|---|---|---|---|
+| TSETMC | `Energy/GetPowerOverview/60`, `BestLimits/GetBestLimitsTopPower/EnergyPower{Buy,Sell}/60/4/0`, `ClosingPrice/GetClosingPriceInfo/{insCode}` | live board, every 5 s in session | `market_quotes` (snapshots) + `free_power_daily` (`source=tsetmc`, provisional) |
+| IEE | `PowerMarket/GetDerivativeFreePowerMarketStatistics` (one Jalali year per request) | final daily history, every 15 min | `free_power_daily` (`source=iee`, final) |
+
+Merging rules (`app/services/free_power.py`): one row per contract per trading day; IEE's row always wins; a TSETMC row only fills a contract-day IEE has not published, and only for the last 7 days and not after the contract's delivery end. Verified 2026-11-12: TSETMC's last live figures equal IEE's final ones exactly (price and trade count) on every contract-day both had.
+
+Units: `price` Rials/kWh (volume-weighted); `energy_kwh` = traded volume x delivery hours (weekly 168; monthly = days of the Jalali month x 24 - IEE's own `kiloWattHours`, e.g. 3,850 x 720 = 2,772,000); `value` = price x energy_kwh in Rials, as IEE's `tradeValue`. TSETMC's per-contract `qTotCap` is not used for value: it sometimes includes the hours and sometimes not.
+
+Not used any more: TSETMC's `GetClosingPriceDailyList` (insCodes are reused for later contracts, so it mixes other contracts' days in - e.g. Aug-Sep 2025 trades at 20-64k under the 1405/07 monthly symbol), IEE's live trade summaries and main-market board, the monthly price report, the main power market and physical Free Power statistics, and `oldsite.iee.ir`. The sections below are the investigation log that led here.
+
 **How these were actually found (2026-08-22):** direct HTTP access to `tsetmc.*` and `iee.ir` domains was unreliable from this development environment for most of this project (see "Connectivity history" below) until the user added the three sites to a VPN allow-list. Once reachable, the sites were **not** scraped by guessing endpoint names. Instead, each site's own production frontend was downloaded and read:
 
 1. Fetch the page HTML, find the `<script src="...">` bundle path (all three relevant frontends — `tsetmc.ir`, `newsite.iee.ir` — are React SPAs; the bundle hash changes on every deploy, so it must be re-resolved from the current page, never hardcoded).

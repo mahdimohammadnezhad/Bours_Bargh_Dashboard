@@ -6,8 +6,7 @@ import httpx
 
 from app.cache.redis_client import cache
 from app.collectors.base import BaseCollector, NormalizedQuote
-from app.collectors.iee_new_collector import IEENewCollector
-from app.collectors.iee_old_collector import IEEOldCollector
+from app.collectors.iee_collector import IEEFreePowerCollector
 from app.collectors.tsetmc_collector import TSETMCCollector
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -30,10 +29,10 @@ def is_active_session(now: datetime | None = None) -> bool:
 
 class CollectorManager:
     def __init__(self) -> None:
+        # The two halves of the one Free Power dataset: TSETMC live, IEE history.
         self.collectors: list[BaseCollector] = [
             TSETMCCollector(),
-            IEENewCollector(),
-            IEEOldCollector(),
+            IEEFreePowerCollector(),
         ]
         self._tasks: list[asyncio.Task] = []
         self._client: httpx.AsyncClient | None = None
@@ -90,7 +89,18 @@ class CollectorManager:
         result = await collector.run_cycle(self._client)
 
         async with db_write_lock(), SessionLocal() as session:
-            quotes, changed = await record_cycle(session, collector, result)
+            quotes, changed, trades_written = await record_cycle(session, collector, result)
+
+        if trades_written:
+            # Clients refetch the board / charts when a source's data changes.
+            await ws_manager.broadcast(
+                {
+                    "type": "trades",
+                    "source": collector.source_id,
+                    "server_time": datetime.now(timezone.utc).isoformat(),
+                    "days": sorted({t.trade_date.isoformat() for t in result.trades})[-5:],
+                }
+            )
 
         if not quotes:
             return
@@ -140,6 +150,7 @@ class CollectorManager:
                 "last_error_at": c.state.last_error_at,
                 "consecutive_failures": c.state.consecutive_failures,
                 "latency_ms": c.state.last_latency_ms,
+                "poll_interval_seconds": self._effective_interval(c),
             }
             for c in self.collectors
         ]

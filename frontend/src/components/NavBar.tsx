@@ -9,15 +9,14 @@ export function NavBar() {
   const { t } = useI18n();
 
   const links = [
-    { href: "/", label: t("nav.overview") },
-    { href: "/free-power", label: t("nav.freePower") },
-    { href: "/health", label: t("nav.health") },
+    { href: "/", label: t("nav.freePower") },
     { href: "/analytics", label: t("nav.analytics") },
     { href: "/history", label: t("nav.history") },
+    { href: "/health", label: t("nav.health") },
   ];
 
   return (
-    <nav className="flex items-center gap-1">
+    <nav className="flex flex-wrap items-center gap-1">
       {links.map((link) => {
         const active = pathname === link.href;
         return (

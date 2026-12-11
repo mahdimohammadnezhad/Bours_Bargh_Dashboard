@@ -1,12 +1,12 @@
-# Iranian Electricity Market Intelligence Dashboard
+# Iran Free Power Market Dashboard
 
-A real-time market-intelligence dashboard for Iran's electricity market: collects data from TSETMC (Energy Exchange) and the Iran Energy Exchange (IEE), stores it as time-series history, and — as later phases land — analyzes it for decision support. See `docs/ARCHITECTURE.md` for the full system design and `docs/DATA_SOURCES.md` for exactly what is and isn't known about the upstream data sources.
+A real-time dashboard for Iran's Free Power (برق آزاد) market - forward base-load contracts, weekly and monthly: today's trading from TSETMC, the full history from the Iran Energy Exchange (IEE), stored as one dataset and analyzed for decision support. See `docs/ARCHITECTURE.md` for the full system design and `docs/DATA_SOURCES.md` for exactly what is and isn't known about the upstream data sources.
 
 ## Read this first: current data-source status
 
-**TSETMC and IEE (new site) are VERIFIED, live, and producing real data** — endpoints were found by downloading each site's production JS bundle and reading its own API client source (not guessed), then confirmed with real HTTP calls. `TSETMCCollector` polls `GET cdn.tsetmc.com/api/Energy/GetPowerOverview/64` (market-wide aggregate: traded value, transaction count, market state). `IEENewCollector` polls `webapi.iee.ir` for per-period/per-submarket trade summaries, a live Free-market snapshot, and a real per-contract trade board (448 electricity contracts with price/volume, confirmed live). Full endpoint list, sample responses, and unit-conversion caveats: `docs/DATA_SOURCES.md`.
+**One market, one dataset, two sources - both VERIFIED and live.** TSETMC and IEE report the same Free Power contracts under the same `energySymbol`; TSETMC shows the day as it trades, IEE publishes each day's final figures with a delay. `TSETMCCollector` polls the TSETMC Free Power board (flow 60: overview, best bids/offers, each listed contract's day so far) every 5 s in session; `IEEFreePowerCollector` reads IEE's per-contract daily statistics report every 15 minutes. `app/services/free_power.py` merges them into the `free_power_daily` table: IEE's final row where it exists, TSETMC's live figures for days IEE has not published yet. Endpoints, sample responses and unit notes: `docs/DATA_SOURCES.md`.
 
-**IEE (old site)** was investigated and found to be a stale, older build of the exact same React app as the new site, calling the exact same `webapi.iee.ir` API — not a distinct data source. `IEEOldCollector` stays an intentional stub (`not_configured`); building a real collector for it would just duplicate `IEENewCollector` against a less-fresh, unreliable mirror.
+Not collected: the old IEE site (a stale build of the same app on the same API) and the main regulated power market.
 
 This environment only reached these sites after the user added them to their VPN's allow-list — direct access was unreliable/blocked before that (see `docs/DATA_SOURCES.md` for that history). If you're running this from a network that can't reach `tsetmc.*`/`iee.ir`, the TSETMC/IEE-new collectors will show `degraded`/`down` rather than fabricated data — that's the project's explicit ground rule against inventing market data, not a bug.
 
@@ -14,23 +14,17 @@ This environment only reached these sites after the user added them to their VPN
 
 **Phase 1 — data pipeline & live dashboard:**
 - `TSETMCCollector` — polls the **verified, live** TSETMC Energy API, with retry, exponential backoff + jitter, circuit breaker, 429/403 handling, and defensive parsing that skips bad records instead of crashing.
-- `IEENewCollector` — polls the **verified, live** IEE `webapi.iee.ir` endpoints (trade summaries + Free-market snapshot).
-- `IEEOldCollector` — intentional stub, `not_configured`. Investigated and closed: it's a stale mirror of `IEENewCollector`'s source, not a distinct one - see `docs/DATA_SOURCES.md`.
+- `IEEFreePowerCollector` — reads the **verified, live** IEE `webapi.iee.ir` Free Power statistics report (full history once per start, then the current Jalali year every 15 minutes).
 - PostgreSQL/TimescaleDB schema (Alembic-migrated) for sources, instruments, quotes, collector logs, and health.
 - Redis cache for the latest snapshot (degrades to DB-only if Redis is down — never a hard dependency).
 - FastAPI REST API + `/ws/market` WebSocket that pushes only changed data.
-- Next.js/TypeScript/Tailwind dashboard: header with connection/market status, KPI cards, live price/volume chart, latest-quotes table, and a Data Health page — all reading real state (including "no data yet" / "source degraded" states), no placeholder numbers.
+- Next.js/TypeScript/Tailwind dashboard, four pages: Free Power market (live board, weekly/monthly prices, order book), Analytics, Historical data (one dataset, CSV export) and Data status (freshness, coverage, TSETMC vs IEE cross-check) — all reading real state, no placeholder numbers.
 
-**Phase 2 — analytics engine** (`backend/app/analytics/`):
-- Descriptive + rolling statistics (mean/median/std/CV/percentiles, rolling mean/volatility).
-- Four anomaly detectors: rolling z-score, IQR, robust (MAD) z-score, percentile-based.
-- Rule-based market regime classification (high/low price, high volatility, high volume, abnormal price), with Observed vs. model-derived vs. interpretation kept as separate fields — never presented as causal.
-- Decision-support insight generation (e.g. "current price is in the 92nd percentile...") traced to real computed evidence, never templated text.
-- Wired into `GET /api/analytics/overview` and `/api/analytics/anomalies`, and a matching Analytics UI tab with an instrument picker. Both return `status: "insufficient_data"` (200, not fabricated numbers) until an instrument has at least 20 stored observations — which won't happen until a collector is verified against a real endpoint (see above).
+**Phase 2 — overview and unusual days** (`app/services/analytics_service.py`, `app/analytics/daily_anomalies.py`), on the daily Free Power series (all contracts, weekly or monthly): the latest price and its change, the period's weighted average, low/high, trend and volatility, weekly vs monthly, a monthly summary; and price jumps / volume spikes, each day judged against the trading days before it.
 
 Tests for collectors, API endpoints, and the full analytics module (stats/anomalies/regime/decision-support, unit + DB-backed), all mocked or synthetic — no test depends on a live external site.
 
-**Phase 3: forecast, patterns, recommendations.** These work on the whole power market, not a single instrument: the daily base-load volume-weighted price since 1398 (IEE) plus a national temperature series (Open-Meteo). See `docs/DATA_SOURCES.md`.
+**Phase 3: forecast, patterns, recommendations.** These work on the same daily Free Power series (from 1404/01, IEE plus today's TSETMC) and a national temperature series (Open-Meteo). With ~1.5 years of history the 6-month outlook honestly reports `insufficient_data` (it needs 36 months); the 14-day forecast, patterns and signal work. The numbers below were measured on the main power market's 7-year history during development. See `docs/DATA_SOURCES.md`.
 - **Forecast** (`app/analytics/forecast.py`):
   - Main output: a 6-month outlook from season (Jalali month), temperature (cooling/heating degrees: the weather forecast for the next 16 days, long-term normals after that), trend and the Nowruz cap reset.
   - Walk-forward validation against "no change" and "linear trend": at 3 months ahead, 12.9% vs 19.3% error and 78% vs 45% correct direction.

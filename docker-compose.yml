@@ -41,7 +41,6 @@ services:
       CORS_ORIGINS: http://localhost:3000
       TSETMC_BASE_URL: ${TSETMC_BASE_URL:-https://cdn.tsetmc.com/api}
       IEE_NEW_BASE_URL: ${IEE_NEW_BASE_URL:-https://webapi.iee.ir/api}
-      IEE_OLD_BASE_URL: ${IEE_OLD_BASE_URL:-https://oldsite.iee.ir}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "8000:8000"

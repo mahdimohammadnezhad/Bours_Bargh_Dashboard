@@ -36,10 +36,18 @@ backend/
 
 ## Collectors
 
-Each collector (`backend/app/collectors/tsetmc_collector.py`, `iee_new_collector.py`, `iee_old_collector.py`) implements the shared `BaseCollector` contract in `backend/app/collectors/base.py`:
+The dashboard is about one market - Free Power (برق آزاد) forward base-load contracts, weekly and monthly - and one dataset, collected from two sides of the same exchange:
+
+- `tsetmc_collector.py` — TSETMC, **live**: the Free Power board (overview, best bids/offers, each listed contract's day so far), every 5 s in session.
+- `iee_collector.py` — IEE (`webapi.iee.ir`), **history**: the per-contract daily statistics report, final figures published with a delay; the full history once per start, then the current Jalali year every 15 minutes.
+
+Both report the same contracts under the same `energySymbol`, so `app/services/free_power.py` stores them as one table, `free_power_daily` (one row per contract per trading day): IEE's row when it exists, otherwise TSETMC's latest live figures for that day, replaced as soon as IEE publishes. TSETMC's own per-contract daily history is not used (it reuses insCodes across contracts). The old IEE site (`oldsite.iee.ir`, a stale build of the same app on the same API) and the main regulated power market are not collected.
+
+Each collector implements the shared `BaseCollector` contract in `backend/app/collectors/base.py`:
 
 - `fetch()` — makes the HTTP call(s) for one polling cycle.
-- `parse(raw)` — turns the raw payload into the canonical `NormalizedQuote` shape. Never throws on a single bad field — logs and skips that field.
+- `parse(raw)` — turns the raw payload into the canonical `NormalizedQuote` shape (live board snapshots in `market_quotes`). Never throws on a single bad field — logs and skips that field.
+- `parse_trades(raw)` — the payload's per-contract daily trading as `DailyTrade`s, stored in `free_power_daily` when the batch changed.
 - `validate(normalized)` — sanity checks (non-negative price/volume, timestamp not absurdly stale/future) before anything is persisted.
 - Per-collector `CollectorState` tracks: last success time, last error, consecutive failures, current backoff interval, circuit-breaker state (`closed` / `open` / `half_open`).
 
@@ -51,7 +59,7 @@ Resilience behavior (per source, independent of the others):
 - HTTP 403 → mark the source `degraded`, stop polling at high frequency, keep a slow background probe.
 - Any single collector crashing never takes down the FastAPI process — collectors run as isolated `asyncio.Task`s supervised by the collector manager, which restarts a crashed task with backoff rather than propagating the exception.
 
-`TSETMCCollector` and `IEENewCollector` now call verified, live endpoints (see `DATA_SOURCES.md`). `IEEOldCollector` runs in a `not_configured` state by design, not by omission: investigation showed `oldsite.iee.ir` is a stale build of the same React app as the new site, calling the same `webapi.iee.ir` API - there is no distinct dataset to collect there, so it makes no network calls and reports itself as such via `/api/health/sources`. The rest of the system (cache, DB, API, frontend) treats "not configured" exactly like "temporarily degraded."
+Both call verified, live endpoints (see `DATA_SOURCES.md`).
 
 ## Adaptive polling
 
@@ -63,9 +71,10 @@ PostgreSQL, with TimescaleDB extension used opportunistically: at startup, the a
 
 Core tables (Phase 1 subset of the full schema in the brief — the rest are added as later phases need them, so migrations stay reviewable):
 
-- `data_sources` — one row per collector (`tsetmc`, `iee_new`, `iee_old`), current health snapshot.
+- `data_sources` — one row per collector (`tsetmc`, `iee_new`), current health snapshot.
+- `free_power_daily` — the Free Power dataset: one row per contract per trading day (price = volume-weighted average in Rials/kWh, min/max, volume, kWh, value, trades, `source` = `iee` final or `tsetmc` provisional). Charts, history, analytics and the forecast all read it.
 - `instruments` — canonical instrument, with `source_instruments` mapping table for per-source identifiers (see the normalization note in `DATA_SOURCES.md`).
-- `market_quotes` — the time-series fact table: timestamp, source, instrument, last price, change, % change, volume, value, transaction count, raw payload reference.
+- `market_quotes` — live board snapshots (TSETMC overview, order book, contracts) as they change: timestamp, source, symbol, price, change, volume, value, transaction count, raw payload.
 - `collector_logs` — structured log of every fetch cycle (start, latency, status, records in/skipped, error).
 - `system_health` — periodic snapshot used by `/api/health/sources` and the Data Health page.
 
@@ -107,12 +116,12 @@ Phase 1 pages: Overview/Real-Time Monitor (merged into one dashboard, since Phas
 ## Known gaps (tracked on purpose, not hidden)
 
 1. This dev environment initially had almost no reliable network route to any of the three sources (VPN/geo-blocking related, not a code issue); the user resolved this by adding the sites to their VPN's allow-list. TSETMC and IEE (new site) are now verified against live responses - endpoints and parameters were read directly out of each site's own production JS bundle rather than guessed - see `DATA_SOURCES.md` for exact paths, params, and sample payloads.
-2. `IEEOldCollector` is a deliberate, closed-investigation stub: `oldsite.iee.ir` turned out to be a stale build of the same app as the new site hitting the same API, not a third data source (see `DATA_SOURCES.md`). Nothing is pending here.
+2. `oldsite.iee.ir` turned out to be a stale build of the same app as the new site hitting the same API, not a third data source (see `DATA_SOURCES.md`); its stub collector was removed.
 3. Cross-source canonical unit reconciliation (§40 of the brief) has real data to work from now - `DATA_SOURCES.md` documents one confirmed unit mismatch (IEE's `tradedValue` is millions of Rials on one endpoint and full Rials on another) - but a general reconciliation layer across all fields/sources is not yet built.
 4. Analytics (`app/analytics/`, Phase 2) is implemented and tested: descriptive/rolling stats, four anomaly detectors (rolling z-score, IQR, robust/MAD z-score, percentile), rule-based regime classification, and decision-support insight generation, wired into `GET /api/analytics/overview` and `/anomalies`. It runs honestly against whatever is in `market_quotes` - real requests return `status: "insufficient_data"` rather than fabricated numbers until enough history exists (see §47 of the brief), which it now does. `/patterns` (historical analogues) and `/recommendations` (evidence-backed recommendation engine) are still Phase 3 stubs: both need a historical-analogue engine that hasn't been built yet.
 5. All primary keys are `BigInteger` for Postgres/production headroom, given the `.with_variant(Integer, "sqlite")` in `app/models/market.py` - SQLite only auto-populates an integer PK when the column's DDL affinity is the literal word `INTEGER` (its rowid alias); a plain `BigInteger` renders as `BIGINT` there and never auto-populates. This was a real bug (not just a test-fixture quirk) - it broke real inserts through `market_service.upsert_quote` the first time this app ran against SQLite, not only ORM-direct test inserts. Both paths now work identically on SQLite and Postgres.
 6. `market_service.get_latest_quotes()` computes "the latest row per (source, symbol)" with a `ROW_NUMBER() OVER (PARTITION BY ...)` window query, not by taking the N globally-most-recent rows and deduping in Python - the latter silently dropped any symbol that ticks less often than the busiest ones once distinct-symbol count approached N (discovered when IEE's ~450 per-cycle contract quotes crowded out the once-a-month historical backfill entirely). A supporting index (`ix_quote_symbol_observed_desc` - see the Alembic migration `a3f7c9d2e1b4`) keeps that query fast; without it, the same query took several seconds against a table that had grown past ~700k rows in one continuous multi-hour local test run. SQLite is also set to `PRAGMA journal_mode=WAL` (`app/database/session.py`) so a live collector writing every few seconds doesn't block the API's own reads - the default rollback-journal mode let a writer starve every reader for the duration of its transaction, which is exactly what a continuously-polling collector does almost constantly.
-7. Historical ingestion (the one item Phase 2 was still missing) is done: `app/services/historical_ingestion.py` backfills IEE's monthly average base-load price (Power/Green/Free) from 1402 onward via `POST /Report/GetPowerMarketMonthlyPrice`, using `jdatetime` for the Jalali→Gregorian conversion the report is keyed by. Runs once automatically on startup if empty (`app/main.py::maybe_run_historical_backfill`, fire-and-forget so it never delays the app becoming ready) and can be re-run manually via `backend/scripts/backfill_historical.py`. Idempotent (upserts by month, never duplicates) - see `docs/DATA_SOURCES.md` for the verified request/response shape.
+7. History is the IEE collector's job (`app/collectors/iee_collector.py`): the full Free Power statistics history once per start, then the current year every 15 minutes, upserted into `free_power_daily`. On the first start after that table was introduced, rows already collected into `market_quotes` are carried over (`free_power.seed_from_market_quotes`).
 
 ## Phased roadmap (mirrors §45 of the project brief)
 

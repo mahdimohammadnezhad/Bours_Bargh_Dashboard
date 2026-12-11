@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { formatInt } from "@/lib/format";
+import { formatInt, jalaliDate } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import type { ModelScore, SeriesInfo, Validation } from "@/lib/types";
 
@@ -71,14 +71,15 @@ export function price(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : formatInt(Math.round(value));
 }
 
-export function MarketScope({ series }: { series: SeriesInfo }) {
+/** What the numbers below are computed from. */
+export function SeriesScope({ series }: { series: SeriesInfo }) {
   const { t } = useI18n();
   return (
     <p className="text-xs text-text-muted">
-      {t("analytics.marketScope", {
-        market: t(`market.${series.market}` as TranslationKey),
-        first: series.first_day ?? "—",
-        last: series.last_day ?? "—",
+      {t("analytics.scope", {
+        series: t(`series.${series.series}` as TranslationKey),
+        first: jalaliDate(series.first_day),
+        last: jalaliDate(series.last_day),
         n: series.trading_days,
       })}{" "}
       · {t("analytics.unit")}

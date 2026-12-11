@@ -43,7 +43,7 @@ class UTCDateTime(TypeDecorator):
 class DataSource(Base):
     __tablename__ = "data_sources"
 
-    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # 'tsetmc' | 'iee_new' | 'iee_old'
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # 'tsetmc' | 'iee_new'
     name: Mapped[str] = mapped_column(String(128))
     base_url: Mapped[str] = mapped_column(String(256))
     status: Mapped[str] = mapped_column(String(32), default="unknown")  # healthy|degraded|down|not_configured
@@ -143,6 +143,45 @@ class CollectorLog(Base):
     records_inserted: Mapped[int] = mapped_column(default=0)
     records_skipped: Mapped[int] = mapped_column(default=0)
     error_message: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+
+
+class FreePowerDaily(Base):
+    """Free Power forward base-load trading, one row per contract per trading day.
+
+    The single stored dataset the dashboard is built on. Both sources report
+    the same contracts under the same `energySymbol`:
+
+    - IEE (webapi.iee.ir statistics) publishes each day's final figures with
+      a delay -> `source="iee"`, authoritative, always overwrites.
+    - TSETMC streams the day as it trades -> `source="tsetmc"`, provisional;
+      written only while IEE has no row for that contract-day yet.
+
+    `price` is the day's volume-weighted average (Rials/kWh), `volume` the
+    traded quantity as both sites report it, `energy_kwh` = volume x the
+    contract's delivery hours and `value` = price x energy_kwh (Rials) - the
+    same definitions IEE uses, so rows from both sources add up consistently.
+    """
+
+    __tablename__ = "free_power_daily"
+    __table_args__ = (UniqueConstraint("symbol", "trade_date", name="uq_free_power_symbol_day"),)
+
+    id: Mapped[int] = mapped_column(_BigIntPK, primary_key=True, autoincrement=True)
+    trade_date: Mapped[date] = mapped_column(Date, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    contract_type: Mapped[str] = mapped_column(String(16), index=True)  # weekly | monthly | other
+    contract_name: Mapped[str] = mapped_column(String(128))
+    delivery_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    delivery_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    price: Mapped[float] = mapped_column(Float)
+    min_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume: Mapped[float] = mapped_column(Float, default=0.0)
+    energy_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    value: Mapped[float] = mapped_column(Float, default=0.0)
+    trades: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(16))  # iee | tsetmc
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())
 
 
 class WeatherDaily(Base):

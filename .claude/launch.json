@@ -1,0 +1,25 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "backend",
+      "runtimeExecutable": "D:/Term2/WERI/Dashboard_bours/backend/.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "app.main:app", "--app-dir", "D:/Term2/WERI/Dashboard_bours/backend", "--host", "127.0.0.1", "--port", "8000"],
+      "cwd": "D:/Term2/WERI/Dashboard_bours/backend",
+      "port": 8000
+    },
+    {
+      "name": "frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--prefix", "D:/Term2/WERI/Dashboard_bours/frontend"],
+      "cwd": "D:/Term2/WERI/Dashboard_bours/frontend",
+      "port": 3000
+    },
+    {
+      "name": "static-site",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8090", "--bind", "127.0.0.1", "--directory", "D:/Term2/WERI/Dashboard_bours/static_site"],
+      "port": 8090
+    }
+  ]
+}

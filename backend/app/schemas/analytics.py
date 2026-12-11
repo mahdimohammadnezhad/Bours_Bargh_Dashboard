@@ -3,72 +3,126 @@ from datetime import date, datetime
 from pydantic import BaseModel
 
 
-class DescriptiveStatsOut(BaseModel):
-    count: int
+# --- overview / anomalies: Free Power daily series (app/services/analytics_service.py)
+
+
+class DayOut(BaseModel):
+    day: date
+    jalali: str
+    price: float
+    min_price: float | None
+    max_price: float | None
+    volume: float
+    energy_kwh: float
+    value: float
+    trades: int
+    contracts: int
+    provisional: bool
+
+
+class LastDayOut(BaseModel):
+    day: date
+    jalali: str
+    price: float
+    provisional: bool
+    prev_day: date | None
+    prev_price: float | None
+    change_pct: float | None
+
+
+class PriceExtremeOut(BaseModel):
+    day: date
+    jalali: str
+    price: float
+
+
+class WindowStatsOut(BaseModel):
+    vwap: float
     mean: float
     median: float
-    minimum: float
-    maximum: float
-    std_dev: float
-    coefficient_of_variation: float | None
-    p10: float
-    p25: float
-    p75: float
-    p90: float
+    low: PriceExtremeOut
+    high: PriceExtremeOut
+    dispersion_pct: float  # std / mean of daily prices
+    daily_volatility_pct: float | None  # std of daily log changes
+    trend_pct: float | None  # last vs first day of the window
+    momentum_20d_pct: float | None
+    last_percentile: float  # where the last price sits among the window's
+    total_value: float
+    total_volume: float
+    total_energy_kwh: float
+    total_trades: int
 
 
-class RegimeOut(BaseModel):
-    observed: dict[str, float]
-    labels: list[str]
-    interpretation: str
+class TypeSummaryOut(BaseModel):
+    contract_type: str
+    last: LastDayOut | None
+    window_vwap: float | None
+    window_trading_days: int
 
 
-class InsightOut(BaseModel):
-    text: str
-    evidence: dict[str, float | str]
+class MonthSummaryOut(BaseModel):
+    label: str
+    year: int
+    month: int
+    vwap: float
+    low: float
+    high: float
+    first_price: float
+    last_price: float
+    trading_days: int
+    value: float
+    volume: float
+    trades: int
 
 
-class AnalyticsOverviewOut(BaseModel):
+class OverviewOut(BaseModel):
     status: str  # "ok" | "insufficient_data"
-    source_id: str
-    source_symbol: str
-    lookback_start: datetime | None = None
-    lookback_end: datetime | None = None
-    available_points: int
-    min_required_points: int
-    price_stats: DescriptiveStatsOut | None = None
-    volume_stats: DescriptiveStatsOut | None = None
-    regime: RegimeOut | None = None
-    insights: list[InsightOut] = []
+    series: str
+    window_days: int
+    trading_days: int
+    min_required: int
+    first_day: date | None = None
+    window_start: date | None = None
+    last: LastDayOut | None = None
+    stats: WindowStatsOut | None = None
+    by_type: list[TypeSummaryOut] = []
+    days: list[DayOut] = []
+    months: list[MonthSummaryOut] = []
 
 
 class AnomalyOut(BaseModel):
-    timestamp: datetime
-    metric: str
-    source: str
-    method: str
-    observed_value: float
-    expected_range: tuple[float, float] | None
+    day: date
+    jalali: str
+    kind: str  # price_jump | volume_spike
     severity: str
-    explanation: str
+    score: float
+    value: float
+    typical_low: float
+    typical_high: float
+    price: float
+    prev_day: date | None
+    prev_price: float | None
+    energy_kwh: float
+    trades: int
+    provisional: bool
 
 
 class AnomaliesOut(BaseModel):
     status: str
-    source_id: str
-    source_symbol: str
-    available_points: int
-    min_required_points: int
+    series: str
+    window_days: int
+    checked_days: int
+    min_required: int
+    baseline_days: int = 0
+    threshold: float = 0.0
     anomalies: list[AnomalyOut] = []
 
 
-# --- forecast / patterns / recommendations (market-level: base-load daily VWAP)
+# --- forecast / patterns / recommendations (daily VWAP + temperature)
 
 
 class SeriesInfo(BaseModel):
-    market: str
-    source_id: str
-    symbol: str
+    series: str
     unit: str
     first_day: date | None
     last_day: date | None

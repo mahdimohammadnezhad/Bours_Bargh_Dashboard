@@ -1,26 +1,23 @@
 import type {
-  AnalyticsOverview,
   AnomaliesResponse,
-  CollectorLog,
+  Board,
+  DataStatus,
   ForecastResponse,
-  Instrument,
+  FreePowerHistory,
   MarketStatus,
+  Overview,
   PatternsResponse,
-  PriceHistory,
-  Quote,
   RecommendationResponse,
-  SourceHealth,
+  Series,
 } from "./types";
-import { DEFAULT_MARKET, type Market } from "./types";
+import { DEFAULT_SERIES } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
-async function getJson<T>(path: string, params?: Record<string, string>): Promise<T> {
+async function getJson<T>(path: string, params?: Record<string, string | undefined>): Promise<T> {
   const url = new URL(path, API_BASE);
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      url.searchParams.set(key, value);
-    }
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined) url.searchParams.set(key, value);
   }
   const res = await fetch(url.toString(), { cache: "no-store" });
   if (!res.ok) {
@@ -31,38 +28,18 @@ async function getJson<T>(path: string, params?: Record<string, string>): Promis
 
 export const api = {
   marketStatus: () => getJson<MarketStatus>("/api/market/status"),
-  sourceHealth: () => getJson<SourceHealth[]>("/api/health/sources"),
-  quotes: (sourceId?: string) =>
-    getJson<Quote[]>("/api/market/quotes", sourceId ? { source_id: sourceId } : undefined),
-  instruments: () => getJson<Instrument[]>("/api/market/instruments"),
-  priceHistory: (sourceId: string, symbol: string, start?: string, end?: string) =>
-    getJson<PriceHistory>("/api/history/prices", {
-      source_id: sourceId,
-      symbol,
-      ...(start ? { start } : {}),
-      ...(end ? { end } : {}),
-    }),
-  collectorLogs: (sourceId?: string, limit = 50) =>
-    getJson<CollectorLog[]>(
-      "/api/health/logs",
-      sourceId ? { source_id: sourceId, limit: String(limit) } : { limit: String(limit) },
-    ),
-  analyticsOverview: (sourceId: string, symbol: string, lookbackDays = 30) =>
-    getJson<AnalyticsOverview>("/api/analytics/overview", {
-      source_id: sourceId,
-      symbol,
-      lookback_days: String(lookbackDays),
-    }),
-  anomalies: (sourceId: string, symbol: string, lookbackDays = 30) =>
-    getJson<AnomaliesResponse>("/api/analytics/anomalies", {
-      source_id: sourceId,
-      symbol,
-      lookback_days: String(lookbackDays),
-    }),
-  forecast: (market: Market = DEFAULT_MARKET) => getJson<ForecastResponse>("/api/analytics/forecast", { market }),
-  patterns: (market: Market = DEFAULT_MARKET) => getJson<PatternsResponse>("/api/analytics/patterns", { market }),
-  recommendations: (market: Market = DEFAULT_MARKET) =>
-    getJson<RecommendationResponse>("/api/analytics/recommendations", { market }),
+  board: (day?: string) => getJson<Board>("/api/market/board", { day }),
+  history: (start?: string, end?: string, contractType: Series = "all") =>
+    getJson<FreePowerHistory>("/api/history/free-power", { start, end, contract_type: contractType }),
+  dataStatus: () => getJson<DataStatus>("/api/health/data-status"),
+  overview: (series: Series = DEFAULT_SERIES, windowDays = 90) =>
+    getJson<Overview>("/api/analytics/overview", { series, window_days: String(windowDays) }),
+  anomalies: (series: Series = DEFAULT_SERIES, windowDays = 180) =>
+    getJson<AnomaliesResponse>("/api/analytics/anomalies", { series, window_days: String(windowDays) }),
+  forecast: (series: Series = DEFAULT_SERIES) => getJson<ForecastResponse>("/api/analytics/forecast", { series }),
+  patterns: (series: Series = DEFAULT_SERIES) => getJson<PatternsResponse>("/api/analytics/patterns", { series }),
+  recommendations: (series: Series = DEFAULT_SERIES) =>
+    getJson<RecommendationResponse>("/api/analytics/recommendations", { series }),
 };
 
 export const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/market";

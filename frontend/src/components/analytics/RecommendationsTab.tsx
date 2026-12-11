@@ -2,10 +2,11 @@
 
 import { EmptyState } from "@/components/EmptyState";
 import { api } from "@/lib/api";
-import type { Market } from "@/lib/types";
+import type { Series } from "@/lib/types";
+import { jalaliDate } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import type { Evidence, Signal } from "@/lib/types";
-import { MarketScope, SectionCard, isolate, monthLabel, monthName, signedPct, useEndpoint, reasonText } from "./common";
+import { SeriesScope, SectionCard, isolate, monthLabel, monthName, signedPct, useEndpoint, reasonText } from "./common";
 
 type Translate = ReturnType<typeof useI18n>["t"];
 
@@ -38,9 +39,9 @@ function evidenceText(t: Translate, e: Evidence): string {
   }
 }
 
-export function RecommendationsTab({ market }: { market: Market }) {
+export function RecommendationsTab({ series }: { series: Series }) {
   const { t } = useI18n();
-  const { data, error } = useEndpoint(() => api.recommendations(market));
+  const { data, error } = useEndpoint(() => api.recommendations(series));
 
   if (error) return <EmptyState title={t("rc.failed")} detail={error} />;
   if (!data) return <EmptyState title={t("analytics.loading")} />;
@@ -51,7 +52,7 @@ export function RecommendationsTab({ market }: { market: Market }) {
 
   return (
     <div className="flex flex-col gap-6">
-      <MarketScope series={data.series} />
+      <SeriesScope series={data.series} />
 
       <section className="flex flex-wrap items-center gap-4 rounded-lg border border-border-hairline bg-surface-1 p-5">
         <span
@@ -62,7 +63,7 @@ export function RecommendationsTab({ market }: { market: Market }) {
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <p className="text-2xl font-semibold text-text-primary">{t(`rc.signal.${signal}` as TranslationKey)}</p>
-          <p className="text-xs text-text-muted">{t("rc.horizon", { asOf: data.as_of ?? "—" })}</p>
+          <p className="text-xs text-text-muted">{t("rc.horizon", { asOf: jalaliDate(data.as_of) })}</p>
         </div>
         {data.agreement_pct !== null && (
           <div className="flex flex-col items-end gap-1 text-end">

@@ -16,12 +16,6 @@ from app.analytics.forecast import (
 )
 from app.analytics.patterns import build_patterns
 from app.analytics.recommendation import build_recommendation
-from app.services.historical_ingestion import (
-    DAILY_SERIES,
-    POWER_BASELOAD_SYMBOL,
-    aggregate_daily_vwap,
-    aggregate_power_baseload_daily,
-)
 from app.services.weather import CITIES, combine_locations
 
 
@@ -175,51 +169,6 @@ class TestPatternsAndRecommendation:
         rec = build_recommendation(monthly, daily, build_patterns(rows, temps, today), None)
         short = next(e for e in rec.evidence if e.key == "short_term")
         assert short.direction == 0 and short.strength == 0.0
-
-
-class TestBaseloadAggregation:
-    ROWS = [
-        # Shaped like live GetDeriativePowerMarketStatistics rows (2026-10-11).
-        {"contract": "بارپايه ماهانه 14050801", "date": "1405/07/18", "avgPrice": "3400", "tradeNo": "79",
-         "tradeValue": "2,958,134,731,920", "tradeValueNumber": 2958134731920, "kiloWattHours": "869,950,080",
-         "energySymbol": "DAP00PFBEXM050801"},
-        {"contract": "بارپايه روزانه 14050727", "date": "1405/07/18", "avgPrice": "3466", "tradeNo": "20",
-         "tradeValue": "84,837,480,000", "tradeValueNumber": 84837480000, "kiloWattHours": "24,480,000",
-         "energySymbol": "DAP00PFBEXD050727"},
-        {"contract": "بارپيك ماهانه 14050801", "date": "1405/07/18", "avgPrice": "4100", "tradeNo": "5",
-         "tradeValue": "1,000,000,000", "kiloWattHours": "243,902", "energySymbol": "DAP00PFPEXM050801"},
-        {"contract": "بارپايه هفتگي 14050802", "date": "1405/07/18", "avgPrice": "0", "tradeNo": "0",
-         "tradeValue": "0", "kiloWattHours": "0", "energySymbol": "DAP00PFBEXW050802"},
-    ]
-
-    def test_one_vwap_quote_per_day_from_traded_base_load_only(self):
-        quotes = aggregate_power_baseload_daily(self.ROWS)
-        assert len(quotes) == 1
-        q = quotes[0]
-        assert q.source_symbol == POWER_BASELOAD_SYMBOL
-        assert q.observed_at.date() == date(2026, 10, 10)
-        expected = (2958134731920 + 84837480000) / (869950080 + 24480000)
-        assert q.last_price == pytest.approx(expected, abs=0.01)
-        assert q.transaction_count == 99
-        assert len(q.raw["contracts"]) == 2  # peak and untraded rows left out
-
-    def test_physical_free_power_excludes_self_supply_and_plain_power(self):
-        # Live 2026-10-21: the physical Free-market report also lists
-        # "برق خودتامین" (~11-18k) and "برق" auctions - not Free Power.
-        rows = [
-            {"tradeDateShamsi": "1405/07/29", "instrumentDisplayName": "برق آزاد", "energySymbol": "DDGNZCAB00W050809",
-             "tradeNo": "3", "totalValueRials": "95,981,760,000", "kiloWattHours": "799,848", "tradedAveragePrice": "120,000"},
-            {"tradeDateShamsi": "1405/07/29", "instrumentDisplayName": "برق خودتامین", "energySymbol": "DSECRCAB00M050201",
-             "tradeNo": "1", "totalValueRials": "1,800,000,000", "kiloWattHours": "100,000", "tradedAveragePrice": "18,000"},
-        ]
-        quotes = aggregate_daily_vwap(rows, DAILY_SERIES["free_physical"])
-        assert len(quotes) == 1
-        assert quotes[0].last_price == pytest.approx(120000, abs=1)
-        assert quotes[0].source_symbol == DAILY_SERIES["free_physical"].symbol
-
-    def test_single_contract_vwap_equals_iee_avg_price(self):
-        q = aggregate_power_baseload_daily(self.ROWS[:1])[0]
-        assert q.last_price == pytest.approx(3400, abs=1)
 
 
 class TestWeatherCombination:

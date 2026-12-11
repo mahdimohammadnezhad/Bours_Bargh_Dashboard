@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>داشبورد برق آزاد | بورس انرژی ایران</title>
+<meta name="description" content="قیمت، روند، پیش‌بینی و تحلیل قراردادهای سلف بار پایه‌ی برق آزاد در بورس انرژی ایران.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <strong>داشبورد برق آزاد</strong>
+    <span>بورس انرژی ایران · TSETMC و گزارش آماری IEE</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <a href="#market" class="tab" data-tab="market">بازار برق آزاد</a>
+    <a href="#analytics" class="tab" data-tab="analytics">تحلیل‌ها</a>
+    <a href="#history" class="tab" data-tab="history">داده‌های تاریخی</a>
+    <a href="#status" class="tab" data-tab="status">وضعیت داده</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <p class="updated" id="updated">در حال بارگذاری داده…</p>
+  <div class="error" id="load-error" hidden></div>
+
+  <!-- ============ بازار ============ -->
+  <section id="market" class="page">
+    <h1>بازار برق آزاد</h1>
+    <p class="lead">قراردادهای سلف بار پایه‌ی هفتگی و ماهانه: معاملات روز از TSETMC و سابقه از گزارش آماری بورس انرژی ایران.</p>
+    <div class="grid kpis" id="kpis"></div>
+    <div class="card" id="outlook"></div>
+    <div class="card">
+      <div class="card-head"><h2>روند قیمت: هفتگی و ماهانه (ریال/کیلووات‌ساعت)</h2><a href="#history" class="link">سابقه‌ی کامل</a></div>
+      <div class="legend"><span><i style="background:var(--c1)"></i>بارپایه هفتگی</span><span><i style="background:var(--c2)"></i>بارپایه ماهانه</span></div>
+      <div class="chart" id="trend-chart"></div>
+      <p class="note">هر نقطه میانگین وزنی قیمت همه‌ی قراردادهای آن نوع در یک روز معاملاتی است (۱۸۰ روز اخیر).</p>
+    </div>
+    <div class="card">
+      <h2 id="lastday-title">قراردادهای معامله‌شده در آخرین روز</h2>
+      <div class="table-wrap" id="lastday-table"></div>
+    </div>
+    <div class="card">
+      <h2>بازار برق آزاد در یک نگاه (TSETMC، آخرین جلسه‌ی معاملاتی)</h2>
+      <div class="grid glance" id="glance"></div>
+    </div>
+    <div class="grid two">
+      <div class="card book"><h2 class="good">برترین قیمت‌های تقاضا</h2><div class="table-wrap" id="book-demand"></div></div>
+      <div class="card book"><h2 class="bad">برترین قیمت‌های عرضه</h2><div class="table-wrap" id="book-supply"></div></div>
+    </div>
+    <p class="note">دفتر سفارش، وضعیتی است که در لحظه‌ی به‌روزرسانی این صفحه ثبت شده است.</p>
+  </section>
+
+  <!-- ============ تحلیل‌ها ============ -->
+  <section id="analytics" class="page" hidden>
+    <h1>تحلیل‌ها</h1>
+    <p class="lead">همه بر پایه‌ی یک داده: میانگین وزنی روزانه‌ی قیمت قراردادهای سلف بار پایه‌ی برق آزاد.</p>
+    <div class="seg" id="series-seg" role="radiogroup" aria-label="سری">
+      <span class="seg-label">سری:</span>
+      <button data-series="all" class="on">همه‌ی قراردادهای بار پایه</button>
+      <button data-series="weekly">بارپایه هفتگی</button>
+      <button data-series="monthly">بارپایه ماهانه</button>
+    </div>
+    <nav class="subtabs" id="an-tabs">
+      <button data-an="overview" class="on">نمای کلی</button>
+      <button data-an="anomalies">روزهای غیرعادی</button>
+      <button data-an="forecast">پیش‌بینی</button>
+      <button data-an="patterns">الگوها</button>
+      <button data-an="recs">پیشنهادها</button>
+    </nav>
+    <div id="an-body"></div>
+  </section>
+
+  <!-- ============ تاریخی ============ -->
+  <section id="history" class="page" hidden>
+    <h1>داده‌های تاریخی</h1>
+    <p class="lead">یک داده‌ی واحد: معاملات روزانه‌ی هر قرارداد سلف بار پایه (گزارش IEE، نهایی) و روزهایی که هنوز منتشر نشده‌اند از TSETMC (لحظه‌ای).</p>
+    <div class="card filters">
+      <label>نوع قرارداد
+        <select id="h-type"><option value="all">همه‌ی قراردادهای بار پایه</option><option value="weekly">بارپایه هفتگی</option><option value="monthly">بارپایه ماهانه</option></select>
+      </label>
+      <label>از تاریخ <input type="date" id="h-start"></label>
+      <label>تا تاریخ <input type="date" id="h-end"></label>
+      <span class="seg small" id="h-range"><button data-days="30">۳۰ روز</button><button data-days="90" class="on">۹۰ روز</button><button data-days="365">یک سال</button><button data-days="0">همه</button></span>
+    </div>
+    <div class="grid kpis" id="h-kpis"></div>
+    <div class="card">
+      <h2>قیمت روزانه (میانگین وزنی، ریال/کیلووات‌ساعت)</h2>
+      <div class="legend" id="h-legend"></div>
+      <div class="chart" id="h-chart"></div>
+    </div>
+    <div class="card">
+      <h2>معاملات هر قرارداد در هر روز</h2>
+      <div class="table-wrap tall" id="h-table"></div>
+    </div>
+  </section>
+
+  <!-- ============ وضعیت داده ============ -->
+  <section id="status" class="page" hidden>
+    <h1>وضعیت داده</h1>
+    <p class="lead">آیا داده‌های برق آزاد به‌روز، کامل و سازگارند؟ وضعیت هر منبع در لحظه‌ی به‌روزرسانی این صفحه، آنچه ذخیره شده، و مقایسه‌ی TSETMC با IEE.</p>
+    <div id="status-body"></div>
+  </section>
+</main>
+
+<footer class="foot">
+  این صفحه از داده‌های داشبورد ساخته شده و به‌صورت دوره‌ای به‌روز می‌شود؛ قیمت‌ها لحظه‌ای نیستند. این ابزار تصمیم‌یار است، نه توصیه‌ی مالی.
+</footer>
+
+<div class="tip" id="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,19 +1,21 @@
-"""Analytics endpoints.
+"""Analytics endpoints, all over one Free Power daily series.
 
-`/overview` and `/anomalies` work per instrument over stored quotes (see
-app/services/analytics_service.py).
+`?series=` picks it: `all` (every forward base-load contract, default),
+`weekly` or `monthly` - each day's volume-weighted price from
+free_power_daily (app/services/free_power.py).
 
-`/forecast`, `/patterns` and `/recommendations` work at market level on the
-power market's daily base-load VWAP and the national temperature series
-(see app/services/forecast_service.py and app/analytics/{forecast,patterns,
-recommendation}.py). If the history or the temperatures are not there yet
-they answer `status: "insufficient_data"` with a reason - never invented
-numbers.
+`/overview` and `/anomalies`: the series' recent statistics, monthly summary
+and unusual days (app/services/analytics_service.py).
+
+`/forecast`, `/patterns` and `/recommendations`: the temperature/season
+forecast, historical patterns and the evidence-based signal
+(app/services/forecast_service.py, app/analytics/). If the history or the
+temperatures are not there yet they answer `status: "insufficient_data"`
+with a reason - never invented numbers.
 """
 
 from datetime import date, timedelta
 
-import jdatetime
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +23,6 @@ from app.analytics.forecast import DailyPoint, ModelScore, MonthPoint
 from app.database.session import get_db
 from app.schemas.analytics import (
     AnalogueOut,
-    AnalyticsOverviewOut,
     AnomaliesOut,
     DailyForecastOut,
     DailyForecastPointOut,
@@ -34,6 +35,7 @@ from app.schemas.analytics import (
     MonthPatternOut,
     MonthTransitionOut,
     ModelScoreOut,
+    OverviewOut,
     PatternsOut,
     RecommendationOut,
     SeriesInfo,
@@ -44,42 +46,37 @@ from app.schemas.analytics import (
 )
 from app.services import analytics_service, forecast_service
 from app.services.forecast_service import HISTORY_TRADING_DAYS, AnalysisBundle
-from app.services.historical_ingestion import SOURCE_ID
+from app.services.free_power import DEFAULT_SERIES, SERIES
+from app.services.free_power import jalali as _jalali
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
-MARKET_QUERY = Query(
-    forecast_service.DEFAULT_MARKET,
-    pattern="^(" + "|".join(forecast_service.MARKETS) + ")$",
-    description="free_forward (Free Power forward base load, default), free_physical, or power (main market base load)",
+SERIES_QUERY = Query(
+    DEFAULT_SERIES,
+    pattern="^(" + "|".join(SERIES) + ")$",
+    description="all (every Free Power forward base-load contract, default), weekly, or monthly",
 )
 
 
-@router.get("/overview", response_model=AnalyticsOverviewOut)
+@router.get("/overview", response_model=OverviewOut)
 async def analytics_overview(
-    source_id: str = Query(...),
-    symbol: str = Query(..., description="source-specific symbol, as returned by /api/market/quotes"),
-    lookback_days: int = Query(30, ge=1, le=365),
+    series: str = SERIES_QUERY,
+    window_days: int = Query(90, ge=7, le=730, description="calendar days of recent trading to summarise"),
     db: AsyncSession = Depends(get_db),
-) -> AnalyticsOverviewOut:
-    return await analytics_service.get_overview(db, source_id, symbol, lookback_days)
+) -> OverviewOut:
+    return await analytics_service.get_overview(db, series, window_days)
 
 
 @router.get("/anomalies", response_model=AnomaliesOut)
 async def anomalies(
-    source_id: str = Query(...),
-    symbol: str = Query(..., description="source-specific symbol, as returned by /api/market/quotes"),
-    lookback_days: int = Query(30, ge=1, le=365),
+    series: str = SERIES_QUERY,
+    window_days: int = Query(180, ge=7, le=730, description="report unusual days from this many calendar days back"),
     db: AsyncSession = Depends(get_db),
 ) -> AnomaliesOut:
-    return await analytics_service.get_anomalies(db, source_id, symbol, lookback_days)
+    return await analytics_service.get_anomalies(db, series, window_days)
 
 
-# ---------------------------------------------------------------- market-level
-
-
-def _jalali(d: date) -> str:
-    return jdatetime.date.fromgregorian(date=d).strftime("%Y/%m/%d")
+# ------------------------------------------------- forecast / patterns / signal
 
 
 def _month_label(month: tuple[int, int]) -> str:
@@ -89,9 +86,7 @@ def _month_label(month: tuple[int, int]) -> str:
 def _series(bundle: AnalysisBundle) -> SeriesInfo:
     rows = bundle.daily_rows
     return SeriesInfo(
-        market=bundle.market,
-        source_id=SOURCE_ID,
-        symbol=bundle.symbol,
+        series=bundle.series,
         unit="Rials/kWh",
         first_day=rows[0][0] if rows else None,
         last_day=rows[-1][0] if rows else None,
@@ -149,8 +144,8 @@ def _day_points(points: list[DailyPoint]) -> list[DailyForecastPointOut]:
 
 
 @router.get("/forecast", response_model=ForecastOut)
-async def forecast(market: str = MARKET_QUERY, db: AsyncSession = Depends(get_db)) -> ForecastOut:
-    bundle = await forecast_service.get_analysis(db, market)
+async def forecast(series: str = SERIES_QUERY, db: AsyncSession = Depends(get_db)) -> ForecastOut:
+    bundle = await forecast_service.get_analysis(db, series)
     daily, monthly = bundle.daily, bundle.monthly
     rows = bundle.daily_rows[-HISTORY_TRADING_DAYS:]
     window_start = rows[0][0] if rows else bundle.today - timedelta(days=180)
@@ -222,8 +217,8 @@ async def forecast(market: str = MARKET_QUERY, db: AsyncSession = Depends(get_db
 
 
 @router.get("/patterns", response_model=PatternsOut)
-async def patterns(market: str = MARKET_QUERY, db: AsyncSession = Depends(get_db)) -> PatternsOut:
-    bundle = await forecast_service.get_analysis(db, market)
+async def patterns(series: str = SERIES_QUERY, db: AsyncSession = Depends(get_db)) -> PatternsOut:
+    bundle = await forecast_service.get_analysis(db, series)
     p = bundle.patterns
     if p.status != "ok":
         return PatternsOut(status=p.status, reason=p.reason, generated_at=bundle.generated_at, series=_series(bundle))
@@ -257,8 +252,8 @@ async def patterns(market: str = MARKET_QUERY, db: AsyncSession = Depends(get_db
 
 
 @router.get("/recommendations", response_model=RecommendationOut)
-async def recommendations(market: str = MARKET_QUERY, db: AsyncSession = Depends(get_db)) -> RecommendationOut:
-    bundle = await forecast_service.get_analysis(db, market)
+async def recommendations(series: str = SERIES_QUERY, db: AsyncSession = Depends(get_db)) -> RecommendationOut:
+    bundle = await forecast_service.get_analysis(db, series)
     r = bundle.recommendation
     return RecommendationOut(
         status=r.status,

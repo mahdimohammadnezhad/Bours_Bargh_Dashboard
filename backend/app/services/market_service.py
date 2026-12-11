@@ -1,5 +1,6 @@
 import hashlib
 import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, func, select
@@ -7,9 +8,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.collectors.base import BaseCollector, CycleResult, NormalizedQuote
+from app.collectors.base import BaseCollector, CycleResult, DailyTrade, NormalizedQuote
 from app.core.config import get_settings
 from app.models.market import CollectorLog, DataSource, MarketQuote
+from app.services.free_power import upsert_trades
 
 settings = get_settings()
 
@@ -57,11 +59,8 @@ async def ensure_data_source(session: AsyncSession, collector: BaseCollector) ->
 
 async def upsert_quote(session: AsyncSession, quote: NormalizedQuote) -> None:
     """Insert one quote, or update it in place if (source_id, source_symbol,
-    observed_at) already exists - shared by the real-time collector cycle
-    (`record_cycle` below) and the historical backfill pipeline
-    (`historical_ingestion.py`), so both dedup/upsert the exact same way.
-
-    Does not commit - callers batch their own commits.
+    observed_at) already exists. Does not commit - callers batch their own
+    commits.
     """
     dialect_name = session.bind.dialect.name if session.bind is not None else "postgresql"
     insert_ = _DIALECT_INSERT.get(dialect_name, pg_insert)
@@ -100,10 +99,17 @@ async def upsert_quote(session: AsyncSession, quote: NormalizedQuote) -> None:
     await session.execute(stmt)
 
 
+def trades_fingerprint(trades: list[DailyTrade]) -> str:
+    payload = sorted(json.dumps(asdict(t), sort_keys=True, default=str) for t in trades)
+    return hashlib.sha256("\n".join(payload).encode()).hexdigest()
+
+
 async def record_cycle(
     session: AsyncSession, collector: BaseCollector, result: CycleResult
-) -> tuple[list[NormalizedQuote], bool]:
-    """Persist one collector cycle: log entry, source health, and any new/changed quotes.
+) -> tuple[list[NormalizedQuote], bool, int]:
+    """Persist one collector cycle: log entry, source health, any new/changed
+    quotes, and the cycle's daily Free Power trades (free_power_daily) when
+    they differ from the last stored batch.
 
     Dedup is per symbol: a quote that is newer than the last one persisted
     for its symbol but otherwise identical is a re-observation, not new
@@ -113,8 +119,8 @@ async def record_cycle(
     rows/hour of duplicates. Older-dated quotes (daily history) are keyed
     rows and always upserted.
 
-    Returns (quotes_written, changed) so the caller broadcasts only what
-    actually changed over the WebSocket.
+    Returns (quotes_written, changed, trades_written) so the caller
+    broadcasts only what actually changed over the WebSocket.
     """
     started = datetime.now(timezone.utc)
     quotes_written: list[NormalizedQuote] = []
@@ -136,6 +142,13 @@ async def record_cycle(
 
     changed = bool(quotes_written)
 
+    trades_written = 0
+    new_trades_fingerprint: str | None = None
+    if result.status == "success" and result.trades:
+        new_trades_fingerprint = trades_fingerprint(result.trades)
+        if new_trades_fingerprint != collector.state.last_trades_fingerprint:
+            trades_written = await upsert_trades(session, result.trades)
+
     source = await session.get(DataSource, collector.source_id)
     if source is not None:
         source.status = collector.state.status
@@ -152,16 +165,18 @@ async def record_cycle(
             status=result.status,
             http_status=result.http_status,
             latency_ms=result.latency_ms,
-            records_fetched=len(result.quotes),
-            records_inserted=len(quotes_written),
-            records_skipped=len(result.quotes) - len(quotes_written),
+            records_fetched=len(result.quotes) + len(result.trades),
+            records_inserted=len(quotes_written) + trades_written,
+            records_skipped=len(result.quotes) - len(quotes_written) + len(result.trades) - trades_written,
             error_message=result.error_message,
         )
     )
     await session.commit()
     collector.state.last_persisted.update(newly_persisted)
+    if new_trades_fingerprint is not None:
+        collector.state.last_trades_fingerprint = new_trades_fingerprint
 
-    return quotes_written, changed
+    return quotes_written, changed, trades_written
 
 
 async def get_latest_quotes(session: AsyncSession, source_id: str | None = None) -> list[MarketQuote]:
@@ -197,27 +212,6 @@ async def get_latest_quotes(session: AsyncSession, source_id: str | None = None)
             MarketQuote.source_symbol == latest_key.c.source_symbol,
             MarketQuote.observed_at == latest_key.c.observed_at,
         ),
-    )
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
-
-
-async def get_price_history(
-    session: AsyncSession,
-    source_id: str,
-    source_symbol: str,
-    start: datetime,
-    end: datetime,
-) -> list[MarketQuote]:
-    stmt = (
-        select(MarketQuote)
-        .where(
-            MarketQuote.source_id == source_id,
-            MarketQuote.source_symbol == source_symbol,
-            MarketQuote.observed_at >= start,
-            MarketQuote.observed_at <= end,
-        )
-        .order_by(MarketQuote.observed_at.asc())
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())

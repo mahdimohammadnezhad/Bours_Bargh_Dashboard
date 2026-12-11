@@ -10,6 +10,7 @@ export interface SourceHealth {
   consecutive_failures: number;
   latency_ms: number | null;
   stale_seconds: number | null;
+  poll_interval_seconds: number | null;
 }
 
 export interface MarketStatus {
@@ -34,148 +35,269 @@ export interface Quote {
   raw: Record<string, unknown> | null;
 }
 
-export interface CollectorLog {
-  source_id: string;
-  started_at: string;
-  finished_at: string | null;
-  status: "success" | "error" | "skipped" | "not_configured";
-  http_status: number | null;
-  latency_ms: number | null;
-  records_fetched: number;
-  records_inserted: number;
-  records_skipped: number;
-  error_message: string | null;
-}
-
-export interface Instrument {
-  symbol: string;
-  name: string;
-  market_segment: string | null;
-}
-
-export interface PriceHistoryPoint {
-  observed_at: string;
-  last_price: number | null;
-  volume: number | null;
-  raw: Record<string, unknown> | null;
-}
-
-export interface PriceHistory {
+interface WsQuote {
   source_id: string;
   source_symbol: string;
-  points: PriceHistoryPoint[];
+  observed_at: string;
+  last_price: number | null;
+  close_price?: number | null;
+  price_change?: number | null;
+  price_change_percent: number | null;
+  volume: number | null;
+  value?: number | null;
+  transaction_count?: number | null;
+  raw?: Record<string, unknown> | null;
 }
 
 export interface WsSnapshotMessage {
   type: "snapshot";
   server_time: string;
-  sources: Array<{
-    source_id: string;
-    name: string;
-    status: SourceStatus;
-    last_success_at: string | null;
-    last_error: string | null;
-    last_error_at: string | null;
-    consecutive_failures: number;
-    latency_ms: number | null;
-  }>;
-  quotes: Array<{
-    source_id: string;
-    source_symbol: string;
-    observed_at: string;
-    last_price: number | null;
-    volume: number | null;
-    price_change_percent: number | null;
-    raw?: Record<string, unknown> | null;
-  }>;
+  quotes: WsQuote[];
 }
 
 export interface WsQuotesMessage {
   type: "quotes";
   source: string;
   server_time: string;
-  quotes: Array<{
-    source_id: string;
-    source_symbol: string;
-    observed_at: string;
-    last_price: number | null;
-    close_price: number | null;
-    price_change: number | null;
-    price_change_percent: number | null;
-    volume: number | null;
-    value: number | null;
-    transaction_count: number | null;
-    raw?: Record<string, unknown> | null;
-  }>;
+  quotes: WsQuote[];
 }
 
-export type WsMessage = WsSnapshotMessage | WsQuotesMessage;
-
-export interface DescriptiveStats {
-  count: number;
-  mean: number;
-  median: number;
-  minimum: number;
-  maximum: number;
-  std_dev: number;
-  coefficient_of_variation: number | null;
-  p10: number;
-  p25: number;
-  p75: number;
-  p90: number;
+/** Stored Free Power trading changed (a source wrote new daily figures). */
+export interface WsTradesMessage {
+  type: "trades";
+  source: string;
+  server_time: string;
+  days: string[];
 }
 
-export interface Regime {
-  observed: Record<string, number>;
-  labels: string[];
-  interpretation: string;
+export type WsMessage = WsSnapshotMessage | WsQuotesMessage | WsTradesMessage;
+
+// ---- the Free Power dataset (free_power_daily) ------------------------------
+
+/** Daily series: every forward base-load contract, or one contract type. */
+export const SERIES = ["all", "weekly", "monthly"] as const;
+export type Series = (typeof SERIES)[number];
+export const DEFAULT_SERIES: Series = "all";
+export type ContractType = "weekly" | "monthly" | "other";
+/** iee = IEE's final figures; tsetmc = live, awaiting IEE. */
+export type DataSourceKind = "iee" | "tsetmc";
+
+export interface ContractDay {
+  trade_date: string;
+  jalali: string;
+  symbol: string;
+  contract_type: ContractType;
+  contract_name: string;
+  delivery_start: string | null;
+  delivery_end: string | null;
+  delivery_start_jalali: string | null;
+  delivery_end_jalali: string | null;
+  price: number;
+  min_price: number | null;
+  max_price: number | null;
+  last_price: number | null;
+  volume: number;
+  energy_kwh: number;
+  value: number;
+  trades: number;
+  source: DataSourceKind;
+  updated_at: string;
 }
 
-export interface Insight {
-  text: string;
-  evidence: Record<string, number | string>;
+export interface SeriesDay {
+  day: string;
+  jalali: string;
+  price: number;
+  volume: number;
+  value: number;
+  trades: number;
+  provisional: boolean;
 }
+
+export interface FreePowerHistory {
+  start: string;
+  end: string;
+  contract_type: Series;
+  rows: ContractDay[];
+  daily: Partial<Record<Series, SeriesDay[]>>;
+}
+
+export interface BoardSummary {
+  traded_today: boolean;
+  price: number | null;
+  price_day: string | null;
+  price_jalali: string | null;
+  previous_price: number | null;
+  previous_jalali: string | null;
+  volume: number;
+  value: number;
+  trades: number;
+  contracts: number;
+  provisional: boolean;
+}
+
+export interface Board {
+  day: string | null;
+  jalali: string | null;
+  previous_day: string | null;
+  rows: ContractDay[];
+  summary: Partial<Record<Series, BoardSummary>>;
+}
+
+// ---- overview / anomalies -----------------------------------------------------
 
 export type AnalyticsStatus = "ok" | "insufficient_data";
 
-export interface AnalyticsOverview {
+export interface LastDay {
+  day: string;
+  jalali: string;
+  price: number;
+  provisional: boolean;
+  prev_day: string | null;
+  prev_price: number | null;
+  change_pct: number | null;
+}
+
+export interface PriceExtreme {
+  day: string;
+  jalali: string;
+  price: number;
+}
+
+export interface WindowStats {
+  vwap: number;
+  mean: number;
+  median: number;
+  low: PriceExtreme;
+  high: PriceExtreme;
+  dispersion_pct: number;
+  daily_volatility_pct: number | null;
+  trend_pct: number | null;
+  momentum_20d_pct: number | null;
+  last_percentile: number;
+  total_value: number;
+  total_volume: number;
+  total_energy_kwh: number;
+  total_trades: number;
+}
+
+export interface OverviewDay {
+  day: string;
+  jalali: string;
+  price: number;
+  min_price: number | null;
+  max_price: number | null;
+  volume: number;
+  energy_kwh: number;
+  value: number;
+  trades: number;
+  contracts: number;
+  provisional: boolean;
+}
+
+export interface MonthSummary {
+  label: string;
+  year: number;
+  month: number;
+  vwap: number;
+  low: number;
+  high: number;
+  first_price: number;
+  last_price: number;
+  trading_days: number;
+  value: number;
+  volume: number;
+  trades: number;
+}
+
+export interface Overview {
   status: AnalyticsStatus;
-  source_id: string;
-  source_symbol: string;
-  lookback_start: string | null;
-  lookback_end: string | null;
-  available_points: number;
-  min_required_points: number;
-  price_stats: DescriptiveStats | null;
-  volume_stats: DescriptiveStats | null;
-  regime: Regime | null;
-  insights: Insight[];
+  series: Series;
+  window_days: number;
+  trading_days: number;
+  min_required: number;
+  first_day: string | null;
+  window_start: string | null;
+  last: LastDay | null;
+  stats: WindowStats | null;
+  by_type: { contract_type: ContractType; last: LastDay | null; window_vwap: number | null; window_trading_days: number }[];
+  days: OverviewDay[];
+  months: MonthSummary[];
 }
 
 export type AnomalySeverity = "low" | "medium" | "high";
 
 export interface Anomaly {
-  timestamp: string;
-  metric: string;
-  source: string;
-  method: string;
-  observed_value: number;
-  expected_range: [number, number] | null;
+  day: string;
+  jalali: string;
+  kind: "price_jump" | "volume_spike";
   severity: AnomalySeverity;
-  explanation: string;
+  score: number;
+  value: number;
+  typical_low: number;
+  typical_high: number;
+  price: number;
+  prev_day: string | null;
+  prev_price: number | null;
+  energy_kwh: number;
+  trades: number;
+  provisional: boolean;
 }
 
-// ---- market-level forecast / patterns / recommendations (base-load daily VWAP)
+export interface AnomaliesResponse {
+  status: AnalyticsStatus;
+  series: Series;
+  window_days: number;
+  checked_days: number;
+  min_required: number;
+  baseline_days: number;
+  threshold: number;
+  anomalies: Anomaly[];
+}
 
-/** Markets the forecast/patterns/recommendations can run on (backend MARKETS). */
-export const MARKETS = ["free_forward", "free_physical", "power"] as const;
-export type Market = (typeof MARKETS)[number];
-export const DEFAULT_MARKET: Market = "free_forward";
+// ---- data status --------------------------------------------------------------
+
+export interface Coverage {
+  first_day: string;
+  last_day: string;
+  last_final_day: string | null;
+  trading_days: number;
+  contracts: number;
+  final_rows: number;
+  provisional_rows: number;
+}
+
+export interface AgreementItem {
+  symbol: string;
+  contract_name: string;
+  day: string;
+  jalali: string;
+  tsetmc_price: number;
+  iee_price: number;
+  diff_pct: number;
+  tsetmc_trades: number;
+  iee_trades: number;
+  status: "matched" | "incomplete" | "mismatched";
+}
+
+export interface DataStatus {
+  server_time: string;
+  today: string;
+  sources: SourceHealth[];
+  weather: { last_fetched_at: string | null; last_observed_day: string | null; forecast_until: string | null };
+  coverage: Partial<Record<ContractType, Coverage>>;
+  latest_day: string | null;
+  latest_final_day: string | null;
+  provisional_days: string[];
+  agreement: { days: number; checked: number; matched: number; incomplete: number; mismatched: number; items: AgreementItem[] };
+  cycles_24h: { source_id: string; success: number; error: number }[];
+  problems: { source_id: string; at: string; http_status: number | null; message: string | null }[];
+}
+
+// ---- forecast / patterns / recommendations --------------------------------------
 
 export interface SeriesInfo {
-  market: Market;
-  source_id: string;
-  symbol: string;
+  series: Series;
   unit: string;
   first_day: string | null;
   last_day: string | null;
@@ -322,13 +444,4 @@ export interface RecommendationResponse {
   volatility_percentile: number | null;
   caution: ("high_volatility" | "temperature_from_normals" | "current_month_partial" | "nowruz_reset_ahead" | "short_history")[];
   evidence: Evidence[];
-}
-
-export interface AnomaliesResponse {
-  status: AnalyticsStatus;
-  source_id: string;
-  source_symbol: string;
-  available_points: number;
-  min_required_points: number;
-  anomalies: Anomaly[];
 }
